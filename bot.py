@@ -1,0 +1,1675 @@
+"""bot-autodetails — magazine automobile automatisé pour autodetails.fr.
+
+Chaîne adaptée de bot-actutv09 (éprouvée en production) :
+- collecte de flux RSS automobiles français publics (sources vérifiées) ;
+- réécriture originale par LLM (clés via brainbot, repli variables d'env) ;
+- publication WordPress via l'API REST (mot de passe d'application),
+  métadonnées SEO SureRank tolérantes, notification IndexNow ;
+- quotas quotidiens par rubrique comptés sur le jour de Paris via l'API WP
+  (Nouveautés 3, Design 1, Technologie 1 — 5 articles/jour maximum) ;
+- anti-doublon par similarité de jetons + revérification du titre final et
+  du slug avant publication (correctif des doublons A9 du 17/12/2026) ;
+- attribution de la source (lien) dans chaque article ;
+- arrêt propre + alerte brainbot si l'API WordPress est en panne.
+
+Aucun secret en dur : tout vient des variables d'environnement (secrets
+GitHub Actions). Le rapport brainbot échoue proprement sans bloquer la
+publication si brainbot refuse ou est injoignable.
+"""
+
+from datetime import datetime, timezone
+import json
+import os
+import re
+import unicodedata
+from urllib.parse import parse_qs, unquote, urlparse
+from zoneinfo import ZoneInfo
+
+from bs4 import BeautifulSoup
+import feedparser
+import requests
+
+PARIS_TZ = ZoneInfo("Europe/Paris")
+
+WP_URL = os.environ["WP_URL"].rstrip("/")
+WP_USER = os.environ["WP_USER"]
+# Le secret GitHub s'appelle WP_APP_PASSWORD (WP_APP_PASS accepté en repli).
+WP_APP_PASS = (os.environ.get("WP_APP_PASSWORD") or os.environ["WP_APP_PASS"]).strip()
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+UNSPLASH_ACCESS_KEY = os.environ.get("UNSPLASH_ACCESS_KEY", "").strip()
+INDEXNOW_KEY = os.environ.get("INDEXNOW_KEY", "").strip()
+INDEXNOW_KEY_LOCATION = os.environ.get("INDEXNOW_KEY_LOCATION", "").strip()
+FORCED_SLOT = os.environ.get("FORCED_SLOT", "auto").strip().lower()
+
+# Variables pour relier bot-autodetails à l'orchestrateur brainbot
+BRAINBOT_URL = os.environ.get("BRAINBOT_URL", "").strip().rstrip("/")
+BRAINBOT_REPORT_PATH = os.environ.get("BRAINBOT_REPORT_PATH", "/api/report").strip()
+BRAINBOT_BOT_KEY = os.environ.get("BRAINBOT_BOT_KEY", "autodetails").strip()
+ORCHESTRATOR_SECRET = os.environ.get("ORCHESTRATOR_SECRET", "").strip()
+BOT_NAME = os.environ.get("BOT_NAME", "bot-autodetails").strip()
+
+WP_AUTH = (WP_USER, WP_APP_PASS)
+HEADERS_WP = {"User-Agent": "AutoDetailsBot/1.0"}
+HEADERS_RSS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    )
+}
+
+MAX_TITLE_LEN = 60
+TARGET_TITLE_MAX = 58
+MAX_META_LEN = 155
+MIN_ARTICLE_WORDS = 400
+
+# Rubriques du site (slugs WordPress existants) et objectifs quotidiens
+# (jour de Paris) : 3 nouveautés, 1 design, 1 technologie — 5 articles/jour.
+CATEGORIES = {
+    "nouveautes": {"name": "Nouveautés", "target": 3},
+    "design": {"name": "Design", "target": 1},
+    "technologie": {"name": "Technologie", "target": 1},
+}
+ALLOWED_CATEGORIES = [c["name"] for c in CATEGORIES.values()]
+DEFAULT_CATEGORY_SLUG = "nouveautes"
+
+# Sources RSS automobiles françaises publiques, vérifiées le 17/12/2026
+# (HTTP 200 et entrées présentes depuis l'environnement de test ; les flux
+# directs L'Argus / Auto Plus / Turbo / Caradisiac n'ont pas pu être
+# vérifiés depuis cet environnement et ne sont donc pas retenus).
+# Les requêtes Google News thématiques (même schéma que bot-actutv09)
+# complètent les deux flux directs retenus.
+NOUVEAUTES_RSS_SOURCES = [
+    "https://fr.motor1.com/rss/news/all/",
+    "https://www.leblogauto.com/feed/",
+    "https://news.google.com/rss/search?q=nouveaut%C3%A9+automobile+when:24h&hl=fr&gl=FR&ceid=FR:fr",
+    "https://news.google.com/rss/search?q=voiture+%C3%A9lectrique+when:24h&hl=fr&gl=FR&ceid=FR:fr",
+    "https://news.google.com/rss/search?q=nouveau+mod%C3%A8le+voiture+when:24h&hl=fr&gl=FR&ceid=FR:fr",
+]
+
+DESIGN_RSS_SOURCES = [
+    "https://news.google.com/rss/search?q=design+automobile+when:72h&hl=fr&gl=FR&ceid=FR:fr",
+    "https://news.google.com/rss/search?q=concept+car+when:72h&hl=fr&gl=FR&ceid=FR:fr",
+]
+
+TECHNOLOGIE_RSS_SOURCES = [
+    "https://news.google.com/rss/search?q=technologie+automobile+when:72h&hl=fr&gl=FR&ceid=FR:fr",
+    "https://news.google.com/rss/search?q=batterie+voiture+%C3%A9lectrique+when:72h&hl=fr&gl=FR&ceid=FR:fr",
+]
+
+SOURCES_BY_CATEGORY = {
+    "nouveautes": NOUVEAUTES_RSS_SOURCES,
+    "design": DESIGN_RSS_SOURCES,
+    "technologie": TECHNOLOGIE_RSS_SOURCES,
+}
+
+# Mots-clés de détection de rubrique pour les flux généralistes
+# (Motor1, Le Blog Auto) : les flux thématiques forcent leur rubrique.
+DESIGN_KEYWORDS = (
+    "design", "concept car", "concept-car", "style", "carrosserie",
+    "habitacle", "interieur", "silhouette", "restylage", "ligne",
+    "phares", "calandre", "jantes", "sellerie", "tableau de bord",
+)
+
+TECHNOLOGIE_KEYWORDS = (
+    "batterie", "recharge", "autonomie", "logiciel", "conduite autonome",
+    "lidar", "puce", "800v", "800 volts", "moteur electrique", "hybride",
+    "hydrogene", "charge rapide", "borne de recharge", "intelligence artificielle",
+    "aide a la conduite", "adas", "plateforme", "architecture electrique",
+)
+
+# Score d'importance éditoriale : les lancements et présentations priment.
+HIGH_IMPORTANCE_KEYWORDS = {
+    "nouveau modele": 4,
+    "nouvelle generation": 4,
+    "presentation": 3,
+    "lancement": 3,
+    "revele": 3,
+    "devoile": 3,
+    "concept": 3,
+    "salon": 3,
+    "mondial de l'auto": 4,
+    "prix": 3,
+    "autonomie": 3,
+    "electrique": 3,
+    "hybride": 2,
+    "sport": 2,
+    "suv": 2,
+    "berline": 2,
+    "citadine": 2,
+    "batterie": 3,
+    "recharge": 2,
+    "restylage": 3,
+    "serie speciale": 2,
+    "edition limitee": 2,
+    "prototype": 3,
+    "essai": 2,
+    "comparatif": 2,
+    "rappel": 3,
+    "securite": 2,
+    "bonus": 2,
+    "leasing": 1,
+}
+
+# Sujets à écarter : promotions, bons plans et contenus non éditoriaux.
+LOW_IMPORTANCE_KEYWORDS = {
+    "code promo": -8,
+    "bon plan": -6,
+    "promo": -5,
+    "soldes": -5,
+    "occasion": -3,
+    "annonce": -4,
+    "horoscope": -8,
+    "quiz": -6,
+    "concours": -5,
+    "gagnez": -6,
+    "people": -6,
+    "tapis rouge": -6,
+}
+
+
+# Fenêtres de rattrapage (heure de Paris, [début, fin[) : GitHub Actions
+# décale ses tâches planifiées, parfois de plusieurs heures. Le bot publie
+# donc ce qui manque pour la journée dès qu'un run tombe dans la fenêtre,
+# et les quotas journaliers empêchent tout doublon.
+SLOT_WINDOWS = {"11h": (7, 14), "16h": (14, 22)}
+
+
+def slot_for_paris_hour(hour: int) -> str | None:
+    """Créneau correspondant à une heure de Paris, ou None la nuit."""
+    for slot, (start, end) in SLOT_WINDOWS.items():
+        if start <= hour < end:
+            return slot
+    return None
+
+
+def detect_active_slot(force_local: bool = False, now: datetime | None = None) -> str | None:
+    """Détermine le créneau actif ('11h' ou '16h') selon l'heure de Paris ou le forçage."""
+    if FORCED_SLOT in {"11h", "16h"}:
+        return FORCED_SLOT
+
+    now_paris = now or datetime.now(PARIS_TZ)
+    slot = slot_for_paris_hour(now_paris.hour)
+    if slot:
+        return slot
+
+    if FORCED_SLOT == "auto" and force_local:
+        return "11h" if now_paris.hour < 14 else "16h"
+
+    return None
+
+
+def paris_day_bounds_utc(now: datetime | None = None) -> tuple[str, str]:
+    """Début du jour de Paris et début d'après-midi (14h Paris), en ISO UTC.
+
+    Sert aux quotas journaliers : l'API WordPress filtre sur des dates UTC,
+    mais la « journée » éditoriale est celle de Paris.
+    """
+    now_paris = now or datetime.now(PARIS_TZ)
+    day_start = now_paris.replace(hour=0, minute=0, second=0, microsecond=0)
+    afternoon_start = now_paris.replace(hour=14, minute=0, second=0, microsecond=0)
+    return (
+        day_start.astimezone(timezone.utc).isoformat(),
+        afternoon_start.astimezone(timezone.utc).isoformat(),
+    )
+
+
+def daily_quota_remaining(done_by_slug: dict) -> dict:
+    """Articles restant à publier aujourd'hui par rubrique (jour de Paris).
+
+    done_by_slug : nombre d'articles déjà publiés aujourd'hui par slug de
+    rubrique. Renvoie {slug: restant} (jamais négatif). Total max 5/jour.
+    """
+    remaining = {}
+    for slug, cfg in CATEGORIES.items():
+        remaining[slug] = max(0, cfg["target"] - int(done_by_slug.get(slug, 0)))
+    return remaining
+
+
+def quotas_snapshot(done_by_slug: dict) -> dict:
+    """État des quotas du jour pour l'affichage brainbot."""
+    return {
+        slug: {"done": int(done_by_slug.get(slug, 0)), "target": cfg["target"]}
+        for slug, cfg in CATEGORIES.items()
+    }
+
+
+def build_surerank_meta(seo_title: str, meta_description: str) -> dict:
+    """Champs SEO SureRank d'un article (meta unique _surerank_meta).
+
+    SureRank range le titre et la description SEO de chaque article dans un
+    tableau _surerank_meta (clés page_title / page_description). Sans ces
+    champs, SureRank retombe sur son modèle global, qui colle le nom du
+    site à la description. On écrit donc les valeurs déjà formatées par le
+    bot (titre ≤ 60 caractères, description ≤ 155, mot-clé cible présent).
+    """
+    description = (meta_description or "").strip()
+    if len(description) > MAX_META_LEN:
+        description = enforce_max_chars(description, MAX_META_LEN)
+    return {
+        "page_title": enforce_max_chars(seo_title, MAX_TITLE_LEN),
+        # La description garde sa ponctuation finale (enforce_max_chars la
+        # retirerait) tant qu'elle tient dans la limite.
+        "page_description": description,
+    }
+
+
+def write_surerank_meta(post_id: int, seo_title: str, meta_description: str) -> bool:
+    """Écrit les champs SureRank de l'article via l'API REST, en fusionnant.
+
+    Lit l'éventuel _surerank_meta existant pour ne pas écraser d'autres
+    réglages SureRank, puis écrit page_title / page_description. Renvoie
+    True si l'écriture a été acceptée ; False (sans bloquer la publication)
+    si la meta n'est pas exposée via REST sur ce site — par exemple si le
+    plugin SureRank n'est pas encore installé sur autodetails.fr.
+    """
+    try:
+        current: dict = {}
+        res = requests.get(
+            f"{WP_URL}/wp-json/wp/v2/posts/{post_id}",
+            params={"context": "edit", "_fields": "meta"},
+            auth=WP_AUTH,
+            headers=HEADERS_WP,
+            timeout=15,
+        )
+        if res.status_code == 200:
+            existing = res.json().get("meta", {}).get("_surerank_meta")
+            if isinstance(existing, dict):
+                current = existing
+        merged = {**current, **build_surerank_meta(seo_title, meta_description)}
+        res = requests.post(
+            f"{WP_URL}/wp-json/wp/v2/posts/{post_id}",
+            json={"meta": {"_surerank_meta": merged}},
+            auth=WP_AUTH,
+            headers=HEADERS_WP,
+            timeout=15,
+        )
+        if res.status_code == 200:
+            written = res.json().get("meta", {}).get("_surerank_meta", {})
+            ok = isinstance(written, dict) and written.get("page_title") == merged["page_title"]
+            print(f"    [SureRank] Meta SEO {'écrite' if ok else 'non confirmée'} pour l'article {post_id}.")
+            return ok
+        print(f"    [SureRank] Écriture meta refusée ({res.status_code}) pour l'article {post_id}.")
+    except Exception as e:
+        print(f"    [SureRank] Erreur écriture meta article {post_id} : {e}")
+    return False
+
+
+def check_wp_api_health() -> tuple[bool, str]:
+    """Vérifie que l'API REST WordPress répond (200 sur /wp-json/).
+
+    Sans elle, le bot ne peut ni vérifier les doublons ni publier : mieux vaut
+    le signaler franchement à brainbot que terminer en « succès » silencieux.
+    """
+    try:
+        res = requests.get(f"{WP_URL}/wp-json/", headers=HEADERS_WP, timeout=15)
+        if res.status_code == 200:
+            return True, "ok"
+        return False, f"http_{res.status_code}"
+    except Exception as e:
+        return False, f"erreur_reseau: {e}"
+
+
+def count_posts_since(since_iso: str, category_id: int | None = None) -> int | None:
+    """Nombre d'articles publiés depuis since_iso, ou None si l'API ne répond pas.
+
+    None = quota inconnu : l'appelant ne doit pas publier (fail-closed),
+    sinon un run répété pourrait créer des doublons.
+    """
+    params: dict[str, object] = {
+        "after": since_iso,
+        "per_page": 100,
+        "status": "publish",
+        "_fields": "id",
+    }
+    if category_id is not None:
+        params["categories"] = category_id
+    try:
+        res = requests.get(
+            f"{WP_URL}/wp-json/wp/v2/posts",
+            params=params,
+            auth=WP_AUTH,
+            headers=HEADERS_WP,
+            timeout=15,
+        )
+        if res.status_code == 200 and isinstance(res.json(), list):
+            return len(res.json())
+        print(f"    [Avertissement quota] Statut {res.status_code}")
+    except Exception as e:
+        print(f"    [Avertissement quota] {e}")
+    return None
+
+
+def _orchestrator_headers() -> dict[str, str]:
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if ORCHESTRATOR_SECRET:
+        headers["Authorization"] = f"Bearer {ORCHESTRATOR_SECRET}"
+        headers["X-Orchestrator-Secret"] = ORCHESTRATOR_SECRET
+    return headers
+
+
+def is_bot_active_in_orchestrator() -> bool | None:
+    """Vérifie si le bot est marqué actif dans BrainBot (None si non joignable)."""
+    if not BRAINBOT_URL:
+        return None
+    try:
+        resp = requests.get(
+            f"{BRAINBOT_URL}/api/bots/{BRAINBOT_BOT_KEY}/detail",
+            headers=_orchestrator_headers(),
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            state = data.get("state") or {}
+            if "active" in state:
+                return bool(state["active"])
+    except Exception:
+        pass
+    return None
+
+
+def request_key_from_orchestrator(provider: str, fallback_key: str = "") -> str:
+    """Récupère une clé API dans le stock central de BrainBot, avec repli sur l'env local."""
+    if BRAINBOT_URL:
+        try:
+            resp = requests.get(
+                f"{BRAINBOT_URL}/api/bots/request-key",
+                params={"provider": provider, "bot": BRAINBOT_BOT_KEY},
+                headers=_orchestrator_headers(),
+                timeout=15,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if data.get("status") == "ok" and data.get("key"):
+                    print(f"    [Orchestrateur] Clé '{provider}' récupérée depuis BrainBot.")
+                    return str(data["key"]).strip()
+        except Exception as exc:
+            print(f"    [Avertissement Orchestrateur] Impossible de récupérer clé '{provider}' : {exc}")
+    return (fallback_key or "").strip()
+
+
+def poll_orchestrator_commands() -> list[dict]:
+    """Récupère les ordres en attente envoyés par BrainBot à bot-autodetails."""
+    if not BRAINBOT_URL:
+        return []
+    try:
+        resp = requests.get(
+            f"{BRAINBOT_URL}/api/bots/{BRAINBOT_BOT_KEY}/commands",
+            headers=_orchestrator_headers(),
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            cmds = data.get("commands") or []
+            if cmds:
+                print(f"    [Orchestrateur] {len(cmds)} ordre(s) reçu(s) pour {BRAINBOT_BOT_KEY}.")
+            return cmds
+    except Exception as exc:
+        print(f"    [Avertissement Orchestrateur] Poll commandes échoué : {exc}")
+    return []
+
+
+def report_to_orchestrator(
+    status: str,
+    message: str,
+    details: dict | None = None,
+) -> None:
+    """Envoie le rapport d'exécution du bot vers brainbot (si configuré).
+
+    Échoue proprement : un refus ou une panne de brainbot ne bloque jamais
+    la publication (le bot « autodetails » peut ne pas encore être
+    enregistré côté brainbot).
+    """
+    if not BRAINBOT_URL:
+        print("    [Orchestrateur] BRAINBOT_URL non défini, envoi ignoré.")
+        return
+
+    report_path = BRAINBOT_REPORT_PATH if BRAINBOT_REPORT_PATH.startswith("/") else f"/{BRAINBOT_REPORT_PATH}"
+    target_url = f"{BRAINBOT_URL}{report_path}"
+
+    merged_details = dict(details or {})
+    if "articles" in merged_details and isinstance(merged_details["articles"], list):
+        merged_details.setdefault("published_articles", merged_details["articles"])
+
+    payload = {
+        "bot": BOT_NAME,
+        "status": status,
+        "message": message,
+        "details": merged_details,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+    try:
+        resp = requests.post(
+            target_url,
+            json=payload,
+            headers=_orchestrator_headers(),
+            timeout=20,
+        )
+        print(f"    [Orchestrateur] Rapport envoyé ({status}) -> HTTP {resp.status_code}")
+    except Exception as exc:
+        print(f"    [Avertissement Orchestrateur] Échec envoi vers {target_url} : {exc}")
+
+
+def normalize_text(text: str) -> str:
+    """Minuscules et suppression des accents pour les comparaisons."""
+    decomposed = unicodedata.normalize("NFD", (text or "").lower())
+    without_accents = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return re.sub(r"\s+", " ", without_accents).strip()
+
+
+def clean_source_title(raw_title: str) -> str:
+    """Supprime le nom du média source après le dernier séparateur."""
+    title = BeautifulSoup(raw_title or "", "html.parser").get_text().strip()
+    title = re.sub(r"\s+", " ", title)
+    title = re.sub(r"\s+[-|–—]\s+[^-|–—]{2,45}$", "", title)
+    return title.strip()
+
+
+def enforce_max_chars(text: str, max_len: int = MAX_TITLE_LEN) -> str:
+    """Garantit strictement une longueur <= max_len caractères (espaces inclus)."""
+    cleaned = BeautifulSoup(text or "", "html.parser").get_text()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -–—|:;,.")
+    if len(cleaned) <= max_len:
+        return cleaned
+
+    cut = cleaned[:max_len].rstrip()
+    last_space = cut.rfind(" ")
+    if last_space >= int(max_len * 0.6):
+        cut = cut[:last_space].rstrip(" -–—|:;,.")
+    result = cut[:max_len].strip(" -–—|:;,.")
+    return result if len(result) <= max_len else cleaned[:max_len].strip()
+
+
+def format_seo_title(raw_text: str, max_len: int = TARGET_TITLE_MAX) -> str:
+    """Nettoie un titre SEO naturel et applique une limite stricte (<= 58 car. par défaut)."""
+    cleaned = clean_source_title(raw_text)
+    cleaned = cleaned.replace('"', "").replace("«", "").replace("»", "").strip()
+    formatted = enforce_max_chars(cleaned, max_len)
+    if formatted:
+        return formatted[0].upper() + formatted[1:]
+    return ""
+
+
+def format_meta_description(raw_text: str, fallback_title: str, max_len: int = MAX_META_LEN) -> str:
+    """Formate une méta-description propre et bornée sans tronquer un mot."""
+    cleaned = BeautifulSoup(raw_text or "", "html.parser").get_text()
+    cleaned = re.sub(r"\s+", " ", cleaned).replace('"', "").strip()
+    if len(cleaned) < 110:
+        suffix = " Retrouvez toutes les nouveautés automobiles sur AutoDetails."
+        cleaned = f"{cleaned}{suffix}".strip() if cleaned else (
+            f"Retrouvez l'essentiel sur {fallback_title} : nouveautés, design et technologie automobile sur AutoDetails."
+        )
+    return enforce_max_chars(cleaned, max_len)
+
+
+def sanitize_tags(raw_tags: list) -> list[str]:
+    """Filtre et normalise les mots-clés / tags SEO (courts, propres, sans doublons)."""
+    cleaned_list: list[str] = []
+    seen = set()
+    candidates = raw_tags if isinstance(raw_tags, list) else []
+
+    for t in candidates:
+        if not isinstance(t, str):
+            continue
+        item = re.sub(r"\s+", " ", BeautifulSoup(t, "html.parser").get_text()).strip(" -–—.,;:")
+        if not item or len(item) < 2 or len(item) > 32:
+            continue
+        norm = normalize_text(item)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        cleaned_list.append(item)
+        if len(cleaned_list) >= 5:
+            break
+
+    if not cleaned_list:
+        cleaned_list = ["Automobile", "Nouveautés auto", "Voiture électrique"]
+    return cleaned_list
+
+
+def count_html_words(html_content: str) -> int:
+    """Compte le nombre de mots utiles dans un contenu HTML."""
+    plain = BeautifulSoup(html_content or "", "html.parser").get_text(" ", strip=True)
+    words = [w for w in re.split(r"\s+", plain) if len(w) >= 2]
+    return len(words)
+
+
+def ensure_seo_structure_and_keyword(
+    html_content: str,
+    focus_keyword: str,
+    meta_description: str,
+    site_url: str,
+    recent_posts: list[dict],
+) -> str:
+    """Vérifie/renforce la présence du mot-clé principal dans l'intro, les H2 et le maillage interne."""
+    content = (html_content or "").strip()
+    kw = (focus_keyword or "").strip()
+    kw_norm = normalize_text(kw)
+    body_norm = normalize_text(BeautifulSoup(content, "html.parser").get_text(" ", strip=True))
+
+    if kw and kw_norm and kw_norm not in body_norm:
+        intro_boost = f"<p><strong>{kw} :</strong> {meta_description}</p>"
+        content = f"{intro_boost}\n{content}"
+
+    if kw and "<h2" not in content.lower():
+        content = f"{content}\n<h2>Ce qu'il faut retenir sur {kw}</h2>\n<p>{meta_description}</p>"
+
+    if not ("<blockquote>" in content.lower() and "<em>" in content.lower()):
+        if recent_posts:
+            chosen = recent_posts[0]
+            block = (
+                f'<blockquote><em>À lire aussi : <a href="{chosen["link"]}">{chosen["title"]}</a></em></blockquote>'
+            )
+        else:
+            block = (
+                f'<blockquote><em>À lire aussi : <a href="{site_url}">Toutes les nouveautés automobiles sur AutoDetails</a></em></blockquote>'
+            )
+        content = f"{content}\n{block}".strip()
+
+    return content
+
+
+def build_news_article_schema(
+    title: str,
+    description: str,
+    article_url: str,
+    site_url: str,
+    section: str,
+    keywords: list[str],
+    image_url: str = "",
+) -> str:
+    """Génère un balisage JSON-LD NewsArticle riche pour l'indexation."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    schema_obj: dict = {
+        "@context": "https://schema.org",
+        "@type": "NewsArticle",
+        "headline": title,
+        "description": description,
+        "articleSection": section,
+        "keywords": ", ".join(keywords[:5]),
+        "inLanguage": "fr-FR",
+        "datePublished": now_iso,
+        "dateModified": now_iso,
+        "mainEntityOfPage": {
+            "@type": "WebPage",
+            "@id": article_url,
+        },
+        "publisher": {
+            "@type": "NewsMediaOrganization",
+            "name": "AutoDetails",
+            "url": site_url,
+        },
+    }
+    if image_url:
+        schema_obj["image"] = [image_url]
+    return f'<script type="application/ld+json">{json.dumps(schema_obj, ensure_ascii=False)}</script>'
+
+
+def extract_json_object(raw_content: str) -> dict:
+    """Extrait un objet JSON de manière fiable même entouré de fences Markdown."""
+    if not raw_content or not isinstance(raw_content, str):
+        raise ValueError("Réponse LLM vide ou non textuelle.")
+
+    cleaned = raw_content.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    start_idx = cleaned.find("{")
+    if start_idx != -1:
+        decoder = json.JSONDecoder()
+        parsed, _ = decoder.raw_decode(cleaned[start_idx:])
+        if isinstance(parsed, dict):
+            return parsed
+
+    raise ValueError("Impossible d'extraire un objet JSON valide depuis la réponse du modèle.")
+
+
+def call_llm_json(prompt: str) -> str:
+    """Appelle OpenRouter en priorité, puis Groq en secours rapide (clés via BrainBot)."""
+    openrouter_key = request_key_from_orchestrator("openrouter", OPENROUTER_API_KEY)
+    groq_key = request_key_from_orchestrator("groq", GROQ_API_KEY)
+
+    providers = []
+    if openrouter_key:
+        providers.append({
+            "name": "OpenRouter",
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "api_key": openrouter_key,
+            "model": "openrouter/free",
+        })
+    if groq_key:
+        for groq_model in ("llama-3.1-8b-instant", "openai/gpt-oss-120b", "llama-3.3-70b-versatile"):
+            providers.append({
+                "name": f"Groq ({groq_model})",
+                "url": "https://api.groq.com/openai/v1/chat/completions",
+                "api_key": groq_key,
+                "model": groq_model,
+            })
+
+    if not providers:
+        raise RuntimeError("Aucune clé LLM disponible (BrainBot ni variables d'env).")
+
+    last_error = None
+    for provider in providers:
+        try:
+            headers = {
+                "Authorization": f"Bearer {provider['api_key']}",
+                "Content-Type": "application/json",
+            }
+            payload = {
+                "model": provider["model"],
+                "messages": [{"role": "user", "content": prompt}],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.45,
+            }
+            response = requests.post(
+                provider["url"],
+                headers=headers,
+                json=payload,
+                timeout=35,
+            )
+            response.raise_for_status()
+            data = response.json()
+            choices = data.get("choices") or []
+            if not choices:
+                raise ValueError(f"Réponse {provider['name']} sans choix : {data}")
+            content = choices[0].get("message", {}).get("content", "")
+            if content:
+                return content
+            raise ValueError(f"Réponse {provider['name']} vide.")
+        except Exception as exc:
+            last_error = exc
+            print(f"    [Avertissement LLM {provider['name']}] Échec : {exc}")
+
+    raise RuntimeError(f"Tous les fournisseurs LLM ont échoué : {last_error}")
+
+
+def resolve_candidate_url(raw_link: str) -> str:
+    """Tente d'extraire une URL directe si un paramètre de redirection est présent."""
+    if not raw_link:
+        return ""
+    parsed = urlparse(raw_link)
+    qs = parse_qs(parsed.query)
+    for key in ("url", "u", "q"):
+        if key in qs and qs[key]:
+            candidate = unquote(qs[key][0])
+            if candidate.startswith("http"):
+                return candidate
+    return raw_link
+
+
+def _extract_paragraphs_from_html(html_text: str) -> list[str]:
+    soup = BeautifulSoup(html_text, "html.parser")
+    for tag in soup(["script", "style", "nav", "header", "footer", "aside", "noscript", "form"]):
+        tag.decompose()
+    container = soup.find("article") or soup.find("main") or soup.body
+    if not container:
+        return []
+    paragraphs = [
+        re.sub(r"\s+", " ", p.get_text(" ", strip=True)).strip()
+        for p in container.find_all("p")
+    ]
+    return [p for p in paragraphs if len(p) >= 45]
+
+
+def fetch_article_context(link: str, fallback_summary: str) -> str:
+    """Récupère un extrait de texte de la page source (y compris après redirection Google News)."""
+    target_url = resolve_candidate_url(link)
+    if not target_url:
+        return fallback_summary
+
+    try:
+        resp = requests.get(target_url, headers=HEADERS_RSS, timeout=10, allow_redirects=True)
+        resp.raise_for_status()
+
+        if "news.google.com" in resp.url:
+            soup_gn = BeautifulSoup(resp.text, "html.parser")
+            for a_tag in soup_gn.find_all("a", href=True):
+                href = a_tag["href"]
+                if href.startswith("http") and "google." not in href:
+                    resp = requests.get(href, headers=HEADERS_RSS, timeout=10, allow_redirects=True)
+                    resp.raise_for_status()
+                    break
+
+        if "news.google.com" in resp.url:
+            return fallback_summary
+
+        meaningful = _extract_paragraphs_from_html(resp.text)
+        if not meaningful:
+            return fallback_summary
+
+        extracted = "\n".join(meaningful[:16])[:4500]
+        return f"{fallback_summary}\n\nExtrait du contexte source :\n{extracted}".strip()
+    except Exception:
+        return fallback_summary
+
+
+def detect_category_slug(title: str, summary: str) -> str:
+    """Déduit la rubrique (slug) d'un article de flux généraliste.
+
+    Design et Technologie priment sur Nouveautés quand leurs mots-clés
+    dominent ; sinon l'article est une nouveauté.
+    """
+    norm = normalize_text(f"{title} {summary}")
+    design_hits = sum(1 for kw in DESIGN_KEYWORDS if kw in norm)
+    techno_hits = sum(1 for kw in TECHNOLOGIE_KEYWORDS if kw in norm)
+    if techno_hits >= 2 and techno_hits >= design_hits:
+        return "technologie"
+    if design_hits >= 2 and design_hits > techno_hits:
+        return "design"
+    if techno_hits == 1 and design_hits == 0:
+        return "technologie"
+    if design_hits == 1 and techno_hits == 0:
+        return "design"
+    return DEFAULT_CATEGORY_SLUG
+
+
+def score_entry_importance(title: str, summary: str) -> int:
+    """Attribue un score d'importance éditoriale automobile."""
+    norm = normalize_text(f"{title} {summary}")
+    score = 0
+    for kw, pts in HIGH_IMPORTANCE_KEYWORDS.items():
+        if kw in norm:
+            score += pts
+    for kw, pts in LOW_IMPORTANCE_KEYWORDS.items():
+        if kw in norm:
+            score += pts
+    if len(summary) > 160:
+        score += 1
+    return score
+
+
+def source_name_from_entry(entry, feed_url: str) -> str:
+    """Nom du média source pour l'attribution (champ source RSS ou domaine)."""
+    source = entry.get("source") if hasattr(entry, "get") else None
+    if isinstance(source, dict):
+        title = str(source.get("title") or "").strip()
+        if title:
+            return title
+    link = str(entry.get("link", "") or "")
+    host = urlparse(link).netloc or urlparse(feed_url).netloc
+    return host.replace("www.", "") or "source"
+
+
+def build_source_attribution(source_name: str, source_url: str) -> str:
+    """Bloc d'attribution de la source, ajouté à chaque article publié."""
+    safe_name = BeautifulSoup(source_name or "source", "html.parser").get_text().strip() or "source"
+    safe_url = (source_url or "").strip()
+    if safe_url.startswith("http"):
+        return (
+            f'<p><em>Source : <a href="{safe_url}" rel="nofollow noopener" '
+            f'target="_blank">{safe_name}</a></em></p>'
+        )
+    return f"<p><em>Source : {safe_name}</em></p>"
+
+
+# Slugs des articles déjà publiés (remplis par get_already_published_titles) :
+# un slug déjà pris signifie que WordPress créerait un « -2 », donc un doublon.
+PUBLISHED_SLUGS: set[str] = set()
+
+
+def get_already_published_titles() -> list[str]:
+    titles: list[str] = []
+    PUBLISHED_SLUGS.clear()
+    try:
+        for page in (1, 2):
+            res = requests.get(
+                f"{WP_URL}/wp-json/wp/v2/posts",
+                params={"per_page": 100, "page": page, "status": "any"},
+                auth=WP_AUTH,
+                headers=HEADERS_WP,
+                timeout=15,
+            )
+            if res.status_code == 200:
+                batch = res.json()
+                if not isinstance(batch, list) or not batch:
+                    break
+                for post in batch:
+                    if isinstance(post, dict):
+                        t = normalize_text(
+                            BeautifulSoup(post.get("title", {}).get("rendered", ""), "html.parser").get_text()
+                        )
+                        if t:
+                            titles.append(t)
+                        slug = str(post.get("slug") or "").strip()
+                        if slug:
+                            PUBLISHED_SLUGS.add(slug)
+                if len(batch) < 100:
+                    break
+            else:
+                if page == 1:
+                    print(f"    [Avertissement WP Titres] Statut {res.status_code}")
+                break
+    except Exception as e:
+        print(f"    [Erreur WP Titres] {e}")
+    return titles
+
+
+def get_recent_posts_for_internal_linking() -> list[dict]:
+    """Récupère les derniers articles publiés pour le maillage interne."""
+    try:
+        res = requests.get(
+            f"{WP_URL}/wp-json/wp/v2/posts",
+            params={"per_page": 5, "status": "publish"},
+            auth=WP_AUTH,
+            headers=HEADERS_WP,
+            timeout=15,
+        )
+        if res.status_code == 200:
+            posts = []
+            for p in res.json():
+                clean_title = BeautifulSoup(
+                    p.get("title", {}).get("rendered", ""), "html.parser"
+                ).get_text().strip()
+                link = p.get("link", "")
+                if clean_title and link:
+                    posts.append({"title": clean_title, "link": link})
+            return posts
+    except Exception as e:
+        print(f"    [Erreur Maillage Interne] {e}")
+    return []
+
+
+def get_or_create_category(category_slug: str) -> int | None:
+    """Résout l'ID WordPress d'une rubrique par slug (créée si absente).
+
+    Renvoie None si la rubrique est introuvable et non créable : l'article
+    concerné est alors sauté plutôt que publié dans « Uncategorized ».
+    """
+    cfg = CATEGORIES.get(category_slug)
+    if cfg is None:
+        return None
+    try:
+        res = requests.get(
+            f"{WP_URL}/wp-json/wp/v2/categories",
+            params={"slug": category_slug, "per_page": 5},
+            auth=WP_AUTH,
+            headers=HEADERS_WP,
+            timeout=15,
+        )
+        if res.status_code == 200:
+            for cat in res.json():
+                if str(cat.get("slug", "")) == category_slug:
+                    return int(cat["id"])
+
+        create_res = requests.post(
+            f"{WP_URL}/wp-json/wp/v2/categories",
+            json={"name": cfg["name"], "slug": category_slug},
+            auth=WP_AUTH,
+            headers=HEADERS_WP,
+            timeout=15,
+        )
+        if create_res.status_code == 201:
+            return int(create_res.json()["id"])
+        print(f"    [Erreur Catégorie] Création '{category_slug}' refusée ({create_res.status_code}).")
+    except Exception as e:
+        print(f"    [Erreur Catégorie] {e}")
+    return None
+
+
+def get_or_create_tag(tag_name: str) -> int | None:
+    cleaned_tag = tag_name.strip()
+    if not cleaned_tag:
+        return None
+    try:
+        res = requests.get(
+            f"{WP_URL}/wp-json/wp/v2/tags",
+            params={"search": cleaned_tag, "per_page": 20},
+            auth=WP_AUTH,
+            headers=HEADERS_WP,
+            timeout=15,
+        )
+        if res.status_code == 200:
+            for tag in res.json():
+                if normalize_text(tag.get("name", "")) == normalize_text(cleaned_tag):
+                    return tag["id"]
+
+        create_res = requests.post(
+            f"{WP_URL}/wp-json/wp/v2/tags",
+            json={"name": cleaned_tag},
+            auth=WP_AUTH,
+            headers=HEADERS_WP,
+            timeout=15,
+        )
+        if create_res.status_code == 201:
+            return create_res.json()["id"]
+    except Exception as e:
+        print(f"    [Erreur Tag '{cleaned_tag}'] {e}")
+    return None
+
+
+def notify_indexnow(post_url: str) -> tuple[bool, str]:
+    """Notifie l'API IndexNow et renvoie (succès, raison).
+
+    La clé vient d'abord de l'environnement (secret GitHub INDEXNOW_KEY), sinon
+    de brainbot. Le fichier de clé est vérifié avant l'envoi : sans lui,
+    IndexNow rejette la soumission. Chaque échec a une raison explicite qui
+    remonte dans le rapport brainbot — jamais de « géré côté plugin » rassurant
+    sans preuve.
+    """
+    if not post_url:
+        return False, "url_absente"
+
+    indexnow_key = INDEXNOW_KEY or request_key_from_orchestrator("indexnow", "")
+    if not indexnow_key:
+        print("    [IndexNow] Aucune clé (ni INDEXNOW_KEY ni brainbot) : soumission non tentée.")
+        return False, "cle_absente"
+
+    parsed = urlparse(post_url)
+    host = parsed.netloc
+    if not host:
+        return False, "url_invalide"
+
+    key_location = (INDEXNOW_KEY_LOCATION or "").strip() or f"{parsed.scheme or 'https'}://{host}/{indexnow_key}.txt"
+
+    try:
+        key_res = requests.get(key_location, headers=HEADERS_WP, timeout=15)
+        if key_res.status_code != 200 or indexnow_key not in key_res.text:
+            print(
+                f"    [IndexNow] Fichier de clé introuvable ou incohérent : {key_location} "
+                f"(HTTP {key_res.status_code})"
+            )
+            return False, "fichier_cle_introuvable"
+    except Exception as e:
+        print(f"    [IndexNow] Vérification du fichier de clé impossible : {e}")
+        return False, "fichier_cle_introuvable"
+
+    payload = {
+        "host": host,
+        "key": indexnow_key,
+        "keyLocation": key_location,
+        "urlList": [post_url],
+    }
+
+    try:
+        res = requests.post(
+            "https://api.indexnow.org/indexnow",
+            json=payload,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            timeout=15,
+        )
+        if res.status_code in (200, 202):
+            print(f"    [IndexNow OK ({res.status_code})] URL soumise : {post_url}")
+            return True, "ok"
+        print(f"    [Avertissement IndexNow {res.status_code}] {res.text[:200]}")
+        return False, f"http_{res.status_code}"
+    except Exception as e:
+        print(f"    [Erreur IndexNow] {e}")
+        return False, "erreur_reseau"
+
+
+def rewrite_article_seo(
+    title: str,
+    summary: str,
+    site_url: str,
+    recent_posts: list[dict],
+    category_slug: str = DEFAULT_CATEGORY_SLUG,
+) -> dict:
+    category_name = CATEGORIES.get(category_slug, CATEGORIES[DEFAULT_CATEGORY_SLUG])["name"]
+
+    if recent_posts:
+        posts_list_str = "\n".join(
+            [f'- Titre : "{p["title"]}" | Lien : {p["link"]}' for p in recent_posts]
+        )
+        linking_instructions = f"""
+    - MAILLAGE INTERNE EN CITATION & ITALIQUE OBLIGATOIRE : Insère obligatoirement dans le contenu HTML un bloc de citation <blockquote> avec le texte et le lien en ITALIQUE (balise <em>) mettant en avant un article connexe parmi cette liste :
+    {posts_list_str}
+    Format attendu : <blockquote><em>À lire aussi : <a href="URL_DE_L_ARTICLE">Titre exact de l'article</a></em></blockquote>
+    """
+    else:
+        linking_instructions = f"""
+    - MAILLAGE INTERNE EN CITATION & ITALIQUE OBLIGATOIRE : Insère un bloc de citation <blockquote><em>À lire aussi : <a href="{site_url}">Toutes les nouveautés automobiles sur AutoDetails</a></em></blockquote>.
+    """
+
+    editorial_role = (
+        "Tu es journaliste automobile et rédacteur SEO senior pour AutoDetails, magazine en ligne "
+        "consacré aux nouveautés véhicules, au design et à la technologie automobile. "
+        "Rédige des phrases naturelles, fluides et grammaticalement complètes (jamais de suite de "
+        "mots-clés sans verbe), explique clairement de quel modèle ou de quelle technologie il "
+        "s'agit, ce qui change par rapport à l'existant, et ce que cela implique pour les "
+        "automobilistes. Réécris entièrement avec tes propres phrases : ne copie aucune phrase "
+        "du texte source."
+    )
+
+    prompt = f"""
+    {editorial_role}
+    À partir des informations suivantes :
+    Titre source : {title}
+    Éléments d'information : {summary}
+
+    Rédige un article automobile original, clair, utile, factuel et optimisé pour le référencement naturel (SEO et plugin SureRank).
+
+    Règles éditoriales et SEO strictes :
+    - TITRE SEO <= 58 CARACTÈRES : "titre_seo" doit faire entre 42 et 58 caractères (espaces compris, strictement sous 60 caractères). Écris un vrai titre de presse lisible et naturel avec un verbe ou une formulation claire, le modèle et le sujet concernés. INTERDICTION d'accoler des mots-clés bruts. Pas de point final, pas de guillemets.
+    - SLUG SEO : "slug_url" court (3 à 5 mots séparés par des tirets), clair, en minuscules sans accents, reflétant le titre SEO.
+    - MÉTA-DESCRIPTION : "meta_description" entre 135 et 155 caractères, rédigée en une ou deux phrases naturelles qui résument l'enjeu de l'article, sans suite de mots-clés collés.
+    - FIABILITÉ FACTUELLE : Appuie-toi uniquement sur les faits présents dans le contexte fourni. N'invente aucun prix, aucune autonomie, aucune date de lancement ni aucune caractéristique technique absente du texte source ; si un détail n'est pas précisé, explique le contexte général sans inventer de chiffres.
+    - STRUCTURE HTML PROPRE :
+      1. Un chapô <p><strong>...</strong></p> intégrant le mot-clé principal dès les premiers mots et répondant clairement aux faits essentiels (Quel modèle, Quoi de neuf, Quand, Pour qui).
+      2. Une synthèse <h2>L'essentiel à retenir</h2> suivie d'une liste <ul> de 3 à 4 points clés complets et informatifs.
+      3. Au moins trois sous-titres <h2> rédigés comme de vrais titres de section (jamais de simples mots-clés), suivis de paragraphes <p> aérés et complets (sans attributs style inline).
+    - MOTS-CLÉS SEO : Fournis 4 à 5 expressions courtes et naturelles ("mots_cles_seo"), le premier étant le mot-clé principal (2 à 4 mots ciblés, par exemple le nom du modèle).
+    - LONGUEUR : Rédige un article développé et substantiel d'environ 500 à 700 mots utiles (minimum {MIN_ARTICLE_WORDS} mots).
+
+    {linking_instructions}
+
+    - Réponds UNIQUEMENT sous forme d'un objet JSON strict valide contenant exactement ces clés :
+      "titre_seo": "Titre SEO naturel de 42 à 58 caractères maximum",
+      "slug_url": "url-courte-optimisee",
+      "meta_description": "Méta-description naturelle de 135 à 155 caractères",
+      "mots_cles_seo": ["Mot-clé principal", "Marque ou modèle", "Rubrique", "Sujet précis"],
+      "contenu_html": "Corps complet de l'article en HTML propre",
+      "mot_cle_photo": "2 mots-clés simples en anglais pour Unsplash",
+      "nom_categorie": "{category_name}"
+    """
+
+    content_str = call_llm_json(prompt)
+    article = extract_json_object(content_str)
+
+    if not article.get("titre_seo") or not article.get("contenu_html"):
+        raise ValueError("Champs obligatoires manquants ('titre_seo' ou 'contenu_html').")
+
+    seo_title = format_seo_title(str(article["titre_seo"]), TARGET_TITLE_MAX)
+    if not seo_title:
+        seo_title = format_seo_title(title, TARGET_TITLE_MAX)
+
+    # La rubrique est celle du candidat (source thématique ou détection),
+    # jamais un choix libre du LLM.
+    cat_name = category_name
+
+    tags = sanitize_tags(article.get("mots_cles_seo"))
+    focus_keyword = tags[0]
+
+    slug_source = str(article.get("slug_url") or seo_title or focus_keyword)
+    slug_url = (
+        re.sub(r"[^a-z0-9-]+", "-", normalize_text(slug_source)).strip("-")[:55]
+        or "nouveaute-automobile"
+    )
+
+    meta_desc = format_meta_description(
+        str(article.get("meta_description") or ""),
+        focus_keyword or seo_title,
+        MAX_META_LEN,
+    )
+
+    body_html = ensure_seo_structure_and_keyword(
+        str(article["contenu_html"]),
+        focus_keyword,
+        meta_desc,
+        site_url,
+        recent_posts,
+    )
+    word_count = count_html_words(body_html)
+    if word_count < MIN_ARTICLE_WORDS:
+        raise ValueError(f"Article généré trop court ({word_count} mots < {MIN_ARTICLE_WORDS}).")
+
+    provisional_url = f"{site_url}/{slug_url}/"
+    schema_script = build_news_article_schema(
+        seo_title,
+        meta_desc,
+        provisional_url,
+        site_url,
+        cat_name,
+        tags,
+    )
+
+    article["titre_seo"] = seo_title
+    article["slug_url"] = slug_url
+    article["meta_description"] = meta_desc
+    article["contenu_html"] = f"{body_html}\n{schema_script}"
+    article["mot_cle_photo"] = str(article.get("mot_cle_photo") or "electric car").strip()
+    article["nom_categorie"] = cat_name
+    article["slug_categorie"] = category_slug
+    article["mots_cles_seo"] = tags
+    article["focus_keyword"] = focus_keyword
+
+    return article
+
+
+def upload_unsplash_image(keyword: str, alt_description: str) -> tuple[int | None, str]:
+    unsplash_key = request_key_from_orchestrator("unsplash", UNSPLASH_ACCESS_KEY)
+    if not unsplash_key:
+        return None, ""
+
+    search_url = "https://api.unsplash.com/search/photos"
+    fallbacks = ["electric car", "sports car", "car interior"]
+    keywords_to_try = [kw for kw in [keyword, *fallbacks] if kw]
+
+    photo = None
+    for kw in keywords_to_try:
+        try:
+            res = requests.get(
+                search_url,
+                params={
+                    "query": kw,
+                    "per_page": 1,
+                    "orientation": "landscape",
+                    "client_id": unsplash_key,
+                },
+                timeout=15,
+            )
+            res.raise_for_status()
+            results = res.json().get("results") or []
+            if results:
+                photo = results[0]
+                break
+        except Exception as e:
+            print(f"    [Avertissement Unsplash '{kw}'] {e}")
+
+    if not photo:
+        return None, ""
+
+    img_url = photo.get("urls", {}).get("regular")
+    if not img_url:
+        return None, ""
+
+    photographer = photo.get("user", {}).get("name", "Unsplash")
+    photographer_url = photo.get("user", {}).get("links", {}).get("html", "https://unsplash.com")
+    download_location = photo.get("links", {}).get("download_location")
+
+    if download_location:
+        try:
+            requests.get(
+                download_location,
+                params={"client_id": unsplash_key},
+                timeout=10,
+            )
+        except Exception as e:
+            print(f"    [Avertissement Unsplash download tracking] {e}")
+
+    try:
+        img_resp = requests.get(img_url, timeout=20)
+        img_resp.raise_for_status()
+        img_data = img_resp.content
+    except Exception as e:
+        print(f"    [Erreur téléchargement image Unsplash] {e}")
+        return None, ""
+
+    wp_media_headers = {
+        **HEADERS_WP,
+        "Content-Disposition": "attachment; filename=autodetails.jpg",
+        "Content-Type": "image/jpeg",
+    }
+    try:
+        media_res = requests.post(
+            f"{WP_URL}/wp-json/wp/v2/media",
+            headers=wp_media_headers,
+            data=img_data,
+            auth=WP_AUTH,
+            timeout=30,
+        )
+        if media_res.status_code == 201:
+            media_json = media_res.json()
+            media_id = media_json["id"]
+            source_url = media_json.get("source_url", "")
+            caption = (
+                f'Photo : <a href="{photographer_url}?utm_source=autodetails&utm_medium=referral" '
+                f'target="_blank" rel="noopener">{photographer}</a> / Unsplash'
+            )
+            requests.post(
+                f"{WP_URL}/wp-json/wp/v2/media/{media_id}",
+                json={"alt_text": alt_description, "caption": caption},
+                auth=WP_AUTH,
+                headers=HEADERS_WP,
+                timeout=15,
+            )
+            return media_id, source_url
+        print(f"    [Erreur Upload Média WP {media_res.status_code}] {media_res.text[:200]}")
+    except Exception as e:
+        print(f"    [Erreur Upload Média WP] {e}")
+    return None, ""
+
+
+_TITLE_STOPWORDS = {
+    "dans", "avec", "pour", "chez", "sous", "entre", "apres", "avant",
+    "plus", "tres", "aussi", "alors", "ainsi", "depuis", "contre", "vers",
+    "sur", "par", "aux", "des", "les", "une", "est", "sont", "qui", "que",
+    # Mots génériques automobiles : deux modèles différents de la même marque
+    # ne doivent pas être confondus (ex. deux SUV électriques distincts).
+    "voiture", "auto", "automobile", "nouveau", "nouvelle", "modele",
+    "france", "prix", "euros",
+}
+
+
+def _title_tokens(text: str) -> set[str]:
+    """Jetons significatifs d'un titre : mots de 3+ lettres et codes courts
+    avec chiffre (208, id.4, 800v…), hors mots-outils et générique auto."""
+    tokens = set()
+    for tok in re.split(r"[^a-z0-9]+", normalize_text(text)):
+        if not tok or tok in _TITLE_STOPWORDS:
+            continue
+        if len(tok) >= 3 or any(ch.isdigit() for ch in tok):
+            tokens.add(tok)
+    return tokens
+
+
+def is_already_published(clean_title: str, existing_titles: list[str]) -> bool:
+    norm_title = normalize_text(clean_title)
+    if not norm_title:
+        return False
+    if norm_title in existing_titles:
+        return True
+
+    significant_words = [
+        w for w in norm_title.split() if len(w) >= 5 and w not in _TITLE_STOPWORDS
+    ]
+    if len(significant_words) >= 3:
+        for existing in existing_titles:
+            if all(w in existing for w in significant_words[:3]):
+                return True
+
+    # Similarité par jetons : le titre publié est réécrit par l'IA (SEO), donc
+    # différent du titre source. Deux titres qui partagent au moins 3 jetons
+    # significatifs et au moins la moitié des jetons du plus court parlent du
+    # même événement (correctif des doublons A9 du 17/12/2026 sur ActuTV09).
+    tokens = _title_tokens(clean_title)
+    if len(tokens) >= 3:
+        for existing in existing_titles:
+            existing_tokens = _title_tokens(existing)
+            if len(existing_tokens) < 3:
+                continue
+            shared = tokens & existing_tokens
+            if len(shared) >= 3 and len(shared) / min(len(tokens), len(existing_tokens)) >= 0.5:
+                return True
+    return False
+
+
+def collect_ranked_candidates(
+    sources: list[str],
+    existing_titles: list[str],
+    category_slug: str,
+    limit_per_feed: int = 6,
+    force_category: bool = True,
+) -> list[dict]:
+    """Collecte les entrées RSS, filtre les doublons et les sujets faibles, et trie par importance.
+
+    force_category=True : la rubrique est celle des sources (flux
+    thématiques). Sinon (flux généralistes), la rubrique est déduite du
+    contenu par detect_category_slug.
+    """
+    seen_norm_titles = set(existing_titles)
+    candidates = []
+
+    for rss_url in sources:
+        print(f"Lecture du flux ({category_slug}) : {rss_url}")
+        try:
+            resp = requests.get(rss_url, headers=HEADERS_RSS, timeout=15)
+            resp.raise_for_status()
+            feed = feedparser.parse(resp.content)
+        except Exception as e:
+            print(f"Erreur lecture flux : {e}")
+            continue
+
+        print(f" -> {len(feed.entries)} articles trouvés")
+
+        for entry in feed.entries[:limit_per_feed]:
+            clean_title = clean_source_title(entry.get("title", ""))
+            norm_title = normalize_text(clean_title)
+            if not clean_title or norm_title in seen_norm_titles:
+                continue
+
+            if is_already_published(clean_title, existing_titles):
+                print(f"    [Ignoré - déjà publié] {clean_title}")
+                continue
+
+            summary_raw = entry.get("summary", entry.get("description", clean_title))
+            clean_summary = BeautifulSoup(summary_raw, "html.parser").get_text().strip() or clean_title
+            importance_score = score_entry_importance(clean_title, clean_summary)
+
+            if importance_score < 0:
+                print(f"    [Ignoré - sujet faible (score {importance_score})] {clean_title}")
+                continue
+
+            seen_norm_titles.add(norm_title)
+            item_slug = category_slug if force_category else detect_category_slug(clean_title, clean_summary)
+            candidates.append({
+                "title": clean_title,
+                "summary": clean_summary,
+                "link": entry.get("link", ""),
+                "score": importance_score,
+                "category_slug": item_slug,
+                "source_name": source_name_from_entry(entry, rss_url),
+            })
+
+    candidates.sort(key=lambda item: item["score"], reverse=True)
+    return candidates
+
+
+def publish_candidate(
+    item: dict,
+    existing_titles: list[str],
+    recent_posts: list[dict],
+    category_ids: dict,
+) -> tuple[str | None, str | None, bool, str]:
+    clean_title = item["title"]
+    category_slug = item.get("category_slug") or DEFAULT_CATEGORY_SLUG
+    if category_slug not in CATEGORIES:
+        category_slug = DEFAULT_CATEGORY_SLUG
+    enriched_summary = fetch_article_context(item["link"], item["summary"])
+    label = category_slug.upper()
+
+    print(f"    [Rédaction {label} | Score {item['score']}] {clean_title}")
+    try:
+        article = rewrite_article_seo(
+            clean_title,
+            enriched_summary,
+            WP_URL,
+            recent_posts,
+            category_slug=category_slug,
+        )
+        # Revérification après réécriture : le titre SEO final peut être un
+        # doublon alors que le titre source ne l'était pas en apparence
+        # (doublons A9 du 17/12/2026). On s'arrête avant catégories, tags,
+        # image et publication.
+        final_title = enforce_max_chars(article["titre_seo"], MAX_TITLE_LEN)
+        if is_already_published(final_title, existing_titles) or article.get("slug_url") in PUBLISHED_SLUGS:
+            print(f"    [Ignoré - doublon après réécriture] {final_title}")
+            return None, None, False, "doublon"
+
+        cat_id = category_ids.get(category_slug)
+        if cat_id is None:
+            print(f"    [Ignoré - rubrique introuvable] {category_slug}")
+            return None, None, False, "categorie_introuvable"
+        cat_name = CATEGORIES[category_slug]["name"]
+
+        tag_ids = []
+        for t_name in article["mots_cles_seo"]:
+            if isinstance(t_name, str):
+                t_id = get_or_create_tag(t_name)
+                if t_id and t_id not in tag_ids:
+                    tag_ids.append(t_id)
+
+        focus_keyword = article["focus_keyword"]
+        media_alt = f"{focus_keyword} — {article['titre_seo']}"
+        media_id, media_url = upload_unsplash_image(
+            article["mot_cle_photo"],
+            media_alt,
+        )
+
+        assert len(final_title) <= MAX_TITLE_LEN, f"Titre trop long : {len(final_title)}"
+
+        # Attribution de la source (lien) en fin d'article, avant le schéma.
+        attribution = build_source_attribution(
+            item.get("source_name", "source"),
+            resolve_candidate_url(item.get("link", "")),
+        )
+        content_with_source = re.sub(
+            r'(<script type="application/ld\+json">.*?</script>)',
+            attribution + r"\n\1",
+            article["contenu_html"],
+            flags=re.DOTALL,
+        )
+        if attribution not in content_with_source:
+            content_with_source = f"{article['contenu_html']}\n{attribution}"
+
+        post_data = {
+            "title": final_title,
+            "slug": article["slug_url"],
+            "excerpt": article["meta_description"],
+            "content": content_with_source,
+            "status": "publish",
+            "categories": [cat_id],
+            "tags": tag_ids,
+            # Champs SEO SureRank dès la création (ignorés sans risque si la
+            # meta n'est pas exposée via REST ; write_surerank_meta confirme).
+            "meta": {"_surerank_meta": build_surerank_meta(final_title, article["meta_description"])},
+        }
+        if media_id is not None:
+            post_data["featured_media"] = media_id
+
+        res = requests.post(
+            f"{WP_URL}/wp-json/wp/v2/posts",
+            json=post_data,
+            auth=WP_AUTH,
+            headers=HEADERS_WP,
+            timeout=20,
+        )
+
+        if res.status_code == 201:
+            created_post = res.json()
+            post_id = created_post.get("id")
+            post_url = created_post.get("link") or f"{WP_URL}/{article['slug_url']}/"
+
+            updated_html = build_news_article_schema(
+                final_title,
+                article["meta_description"],
+                post_url,
+                WP_URL,
+                cat_name,
+                article["mots_cles_seo"],
+                image_url=media_url,
+            )
+            final_content = re.sub(
+                r'<script type="application/ld\+json">.*?</script>',
+                updated_html,
+                content_with_source,
+                flags=re.DOTALL,
+            )
+            if post_id and final_content != content_with_source:
+                requests.post(
+                    f"{WP_URL}/wp-json/wp/v2/posts/{post_id}",
+                    json={"content": final_content},
+                    auth=WP_AUTH,
+                    headers=HEADERS_WP,
+                    timeout=15,
+                )
+
+            existing_titles.append(normalize_text(final_title))
+            existing_titles.append(normalize_text(clean_title))
+            if article.get("slug_url"):
+                PUBLISHED_SLUGS.add(article["slug_url"])
+            print(
+                f"    [SUCCÈS {label} ({len(final_title)} car. | Mot-clé: '{focus_keyword}')] "
+                f"Article publié dans '{cat_name}' : {final_title} -> {post_url}"
+            )
+            if post_id:
+                write_surerank_meta(post_id, final_title, article["meta_description"])
+            indexed_ok, indexnow_status = notify_indexnow(post_url)
+            return final_title, cat_name, indexed_ok, indexnow_status
+
+        print(f"    [ERREUR WP {res.status_code}] : {res.text[:300]}")
+    except Exception as e:
+        print(f"    [ERREUR TRAITEMENT {label}] : {e}")
+    return None, None, False, "non_tente"
+
+
+def publish_up_to(
+    candidates: list[dict],
+    max_count: int,
+    existing_titles: list[str],
+    recent_posts: list[dict],
+    category_ids: dict,
+) -> list[tuple[str, str, bool, str]]:
+    """Publie jusqu'à max_count articles distincts parmi les candidats.
+
+    Les candidats déjà publiés (titre connu) sont écartés par
+    collect_ranked_candidates et par existing_titles, mis à jour à chaque
+    publication : aucun doublon dans le même run.
+    """
+    published: list[tuple[str, str, bool, str]] = []
+    for item in candidates:
+        if len(published) >= max_count:
+            break
+        if normalize_text(item["title"]) in existing_titles:
+            continue
+        title, cat_name, indexed_ok, indexnow_status = publish_candidate(
+            item, existing_titles, recent_posts, category_ids
+        )
+        if title:
+            published.append((title, cat_name, indexed_ok, indexnow_status))
+    return published
+
+
+def run() -> None:
+    pending_commands = poll_orchestrator_commands()
+    command_names = [str(c.get("command", "")).strip() for c in pending_commands if isinstance(c, dict)]
+    force_local = any(cmd in {"generate_drafts", "publish_article", "run_now"} for cmd in command_names)
+
+    bot_active = is_bot_active_in_orchestrator()
+    if bot_active is False and not force_local:
+        print("    [Orchestrateur] Bot marqué 'en veille' dans BrainBot, publication ignorée.")
+        report_to_orchestrator(
+            "en veille",
+            "Bot en veille dans BrainBot (aucune publication effectuée).",
+            {"executed_commands": command_names},
+        )
+        return
+
+    slot = detect_active_slot(force_local=force_local)
+    now_paris = datetime.now(PARIS_TZ).strftime("%Y-%m-%d %H:%M")
+    if not slot:
+        print(f"    [Horaire] Heure Paris actuelle ({now_paris}) hors fenêtres de publication (7h-22h), rien à publier.")
+        report_to_orchestrator(
+            "ok",
+            f"Hors fenêtre de publication (7h-22h Paris) à {now_paris}.",
+            {"published_count": 0, "executed_commands": command_names},
+        )
+        return
+
+    print(f"    [Créneau actif] {slot} (Paris : {now_paris})")
+
+    # Sans API REST, ni quotas ni anti-doublon ne sont vérifiables : on signale
+    # la panne à brainbot au lieu de terminer en « succès » sans rien publier.
+    api_ok, api_detail = check_wp_api_health()
+    if not api_ok:
+        print(f"    [Site] API WordPress en échec ({api_detail}) : publication suspendue.")
+        report_to_orchestrator(
+            "error",
+            f"Site WordPress en erreur ({api_detail} sur /wp-json/) : publication suspendue, vérifier le site.",
+            {"slot": slot, "published_count": 0, "wp_api": api_detail, "executed_commands": command_names},
+        )
+        return
+
+    # Rubriques : résolution des IDs WordPress par slug. Une rubrique
+    # introuvable est sautée (jamais de publication en « Uncategorized »).
+    category_ids: dict[str, int] = {}
+    missing_categories: list[str] = []
+    for slug in CATEGORIES:
+        cat_id = get_or_create_category(slug)
+        if cat_id is None:
+            missing_categories.append(slug)
+        else:
+            category_ids[slug] = cat_id
+
+    # Quotas journaliers (jour de Paris) : un run répété ou décalé ne republie
+    # pas ce qui est déjà paru aujourd'hui. Quota inconnu (None) = pas de publication.
+    # Objectifs : Nouveautés 3, Design 1, Technologie 1 (5 articles/jour max).
+    day_start_iso, _afternoon_start_iso = paris_day_bounds_utc()
+    done_by_slug: dict[str, int] = {}
+    for slug, cat_id in category_ids.items():
+        count = count_posts_since(day_start_iso, cat_id)
+        if count is None:
+            print("    [Quota] Comptage impossible (API WordPress) : publication suspendue par prudence.")
+            report_to_orchestrator(
+                "error",
+                "Quota journalier invérifiable (API WordPress) : publication suspendue pour éviter les doublons.",
+                {"slot": slot, "published_count": 0, "executed_commands": command_names},
+            )
+            return
+        done_by_slug[slug] = count
+
+    existing_titles = get_already_published_titles()
+    recent_posts = get_recent_posts_for_internal_linking()
+    published_items: list[str] = []
+    indexnow_success_count = 0
+    indexnow_statuses: list[str] = []
+
+    def _record(results: list[tuple[str, str, bool, str]]) -> None:
+        nonlocal indexnow_success_count
+        for title, cat, ok, ix_status in results:
+            published_items.append(f"[{cat}] {title}")
+            indexnow_statuses.append(ix_status)
+            if ok:
+                indexnow_success_count += 1
+
+    remaining = daily_quota_remaining(done_by_slug)
+
+    # Collecte par rubrique. Les flux généralistes (Motor1, Le Blog Auto,
+    # deux premiers flux Nouveautés) passent par la détection de rubrique ;
+    # les flux thématiques Google News forcent leur rubrique.
+    candidates_by_slug: dict[str, list[dict]] = {slug: [] for slug in CATEGORIES}
+    generalist_sources = NOUVEAUTES_RSS_SOURCES[:2]
+    thematic_sources = NOUVEAUTES_RSS_SOURCES[2:]
+    if any(remaining.get(slug, 0) > 0 for slug in CATEGORIES):
+        for item in collect_ranked_candidates(
+            generalist_sources,
+            existing_titles,
+            category_slug=DEFAULT_CATEGORY_SLUG,
+            limit_per_feed=8,
+            force_category=False,
+        ):
+            candidates_by_slug[item["category_slug"]].append(item)
+
+    for slug in CATEGORIES:
+        if remaining.get(slug, 0) <= 0:
+            print(f"    [Info {slug}] Quota du jour déjà rempli ({done_by_slug.get(slug, 0)} article(s)).")
+            continue
+        sources = thematic_sources if slug == "nouveautes" else SOURCES_BY_CATEGORY[slug]
+        candidates_by_slug[slug].extend(
+            collect_ranked_candidates(
+                sources,
+                existing_titles,
+                category_slug=slug,
+                limit_per_feed=8,
+                force_category=True,
+            )
+        )
+        candidates_by_slug[slug].sort(key=lambda item: item["score"], reverse=True)
+
+    # Publication rubrique par rubrique, dans la limite des quotas restants.
+    for slug in CATEGORIES:
+        to_publish = remaining.get(slug, 0)
+        if to_publish <= 0 or slug not in category_ids:
+            continue
+        published = publish_up_to(
+            candidates_by_slug[slug], to_publish, existing_titles, recent_posts, category_ids
+        )
+        _record(published)
+        done_by_slug[slug] = done_by_slug.get(slug, 0) + len(published)
+
+    details = {
+        "slot": slot,
+        "published_count": len(published_items),
+        "indexnow_indexed_count": indexnow_success_count,
+        "indexnow_statuses": indexnow_statuses,
+        "articles": published_items,
+        "quotas": quotas_snapshot(done_by_slug),
+        "executed_commands": command_names,
+    }
+    if missing_categories:
+        details["missing_categories"] = missing_categories
+
+    if published_items:
+        summary_msg = (
+            f"[{slot}] {len(published_items)} article(s) publié(s) (IndexNow OK: {indexnow_success_count}/{len(published_items)}) : "
+            + " | ".join(published_items)
+        )
+        indexnow_failures = [s for s in indexnow_statuses if s != "ok"]
+        if indexnow_failures:
+            summary_msg += f" — ⚠️ IndexNow en échec : {', '.join(indexnow_failures)}"
+        report_to_orchestrator("ok", summary_msg, details)
+    else:
+        report_to_orchestrator(
+            "ok",
+            f"[{slot}] Exécution terminée sans nouvel article publié.",
+            details,
+        )
+
+
+if __name__ == "__main__":
+    try:
+        run()
+    except Exception as exc:
+        report_to_orchestrator(
+            "error",
+            f"Erreur critique dans bot-autodetails : {exc}",
+        )
+        raise
