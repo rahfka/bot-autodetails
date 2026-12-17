@@ -1,0 +1,44 @@
+name: Bot AutoDetails
+
+on:
+  schedule:
+    # Toutes les 2 h ; le bot ne publie que dans les fenêtres 7h-22h Paris
+    # et les quotas quotidiens empêchent les doublons.
+    - cron: "0 6,8,10,12,14,16,18,20 * * *"
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: "Créneau à forcer (auto, 11h, 16h)"
+        required: false
+        default: "auto"
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout du dépôt
+        uses: actions/checkout@v4
+
+      - name: Installer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Installer les dépendances
+        run: pip install -r requirements.txt
+
+      - name: Lancer le bot
+        env:
+          WP_URL: ${{ secrets.WP_URL }}
+          WP_USER: ${{ secrets.WP_USER }}
+          WP_APP_PASSWORD: ${{ secrets.WP_APP_PASSWORD }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          UNSPLASH_ACCESS_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY }}
+          INDEXNOW_KEY: ${{ secrets.INDEXNOW_KEY }}
+          INDEXNOW_KEY_LOCATION: ${{ secrets.INDEXNOW_KEY_LOCATION }}
+          BRAINBOT_URL: ${{ secrets.BRAINBOT_URL }}
+          BRAINBOT_BOT_KEY: autodetails
+          ORCHESTRATOR_SECRET: ${{ secrets.ORCHESTRATOR_SECRET }}
+          FORCED_SLOT: ${{ github.event.inputs.slot }}
+        run: python bot.py
