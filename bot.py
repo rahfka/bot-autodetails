@@ -18,6 +18,7 @@ publication si brainbot refuse ou est injoignable.
 """
 
 from datetime import datetime, timezone
+import html as _html
 import json
 import os
 import re
@@ -31,8 +32,8 @@ import requests
 
 PARIS_TZ = ZoneInfo("Europe/Paris")
 
-WP_URL = os.environ["WP_URL"].rstrip("/")
-WP_USER = os.environ["WP_USER"]
+WP_URL = os.environ["WP_URL"].strip().rstrip("/")
+WP_USER = os.environ["WP_USER"].strip()
 # Le secret GitHub s'appelle WP_APP_PASSWORD (WP_APP_PASS accepté en repli).
 WP_APP_PASS = (os.environ.get("WP_APP_PASSWORD") or os.environ["WP_APP_PASS"]).strip()
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
@@ -56,7 +57,9 @@ HEADERS_RSS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    )
+    ),
+    "Accept": "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/html;q=0.8, */*;q=0.5",
+    "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.5",
 }
 
 MAX_TITLE_LEN = 60
@@ -255,15 +258,13 @@ def build_surerank_meta(seo_title: str, meta_description: str) -> dict:
     }
 
 
-def write_surerank_meta(post_id: int, seo_title: str, meta_description: str) -> bool:
-    """Écrit les champs SureRank de l'article via l'API REST, en fusionnant.
+def _surerank_route() -> str:
+    return f"{WP_URL}/wp-json/surerank/v1/post/seo-settings"
 
-    Lit l'éventuel _surerank_meta existant pour ne pas écraser d'autres
-    réglages SureRank, puis écrit page_title / page_description. Renvoie
-    True si l'écriture a été acceptée ; False (sans bloquer la publication)
-    si la meta n'est pas exposée via REST sur ce site — par exemple si le
-    plugin SureRank n'est pas encore installé sur autodetails.fr.
-    """
+
+def _write_surerank_meta_legacy(post_id: int, seo_title: str, meta_description: str) -> bool:
+    """Ancien chemin (meta _surerank_meta via wp/v2) : repli si la route
+    SureRank officielle est absente (plugin ancien ou non installé)."""
     try:
         current: dict = {}
         res = requests.get(
@@ -288,9 +289,79 @@ def write_surerank_meta(post_id: int, seo_title: str, meta_description: str) -> 
         if res.status_code == 200:
             written = res.json().get("meta", {}).get("_surerank_meta", {})
             ok = isinstance(written, dict) and written.get("page_title") == merged["page_title"]
-            print(f"    [SureRank] Meta SEO {'écrite' if ok else 'non confirmée'} pour l'article {post_id}.")
+            print(f"    [SureRank] Meta SEO {'écrite (ancien chemin)' if ok else 'non confirmée'} pour l'article {post_id}.")
             return ok
         print(f"    [SureRank] Écriture meta refusée ({res.status_code}) pour l'article {post_id}.")
+    except Exception as e:
+        print(f"    [SureRank] Erreur écriture meta article {post_id} : {e}")
+    return False
+
+
+def write_surerank_meta(
+    post_id: int,
+    seo_title: str,
+    meta_description: str,
+    focus_keyword: str = "",
+) -> bool:
+    """Écrit titre/description SEO via la route officielle SureRank.
+
+    La meta _surerank_meta n'est pas exposée en écriture par wp/v2 : l'ancien
+    chemin répondait 200 sans rien persister (« non confirmée » ×5 le
+    17/12/2026, description régénérée par le gabarit global). La route
+    /surerank/v1/post/seo-settings (POST {post_id, metaData}) est le chemin
+    du plugin ; la confirmation se fait par relecture GET de la même route.
+    Repli sur l'ancien chemin si la route est absente (404). Ne bloque
+    jamais la publication.
+    """
+    meta_data = build_surerank_meta(seo_title, meta_description)
+    if focus_keyword:
+        meta_data["focus_keyword"] = focus_keyword
+    try:
+        res = requests.post(
+            _surerank_route(),
+            json={"post_id": post_id, "metaData": meta_data},
+            auth=WP_AUTH,
+            headers=HEADERS_WP,
+            timeout=20,
+        )
+        if res.status_code == 404:
+            return _write_surerank_meta_legacy(post_id, seo_title, meta_description)
+        if res.status_code != 200:
+            # Un hébergeur peut bloquer la route officielle (403 pare-feu) :
+            # on tente l'ancien chemin avant d'abandonner.
+            print(f"    [SureRank] Route officielle refusée ({res.status_code}) pour l'article {post_id}, repli ancien chemin.")
+            return _write_surerank_meta_legacy(post_id, seo_title, meta_description)
+        try:
+            body = res.json()
+        except Exception:
+            body = {}
+        if isinstance(body, dict) and body.get("success") is False:
+            print(f"    [SureRank] Écriture refusée pour l'article {post_id} : {str(body.get('message') or body)[:160]}")
+            return _write_surerank_meta_legacy(post_id, seo_title, meta_description)
+        # Confirmation par relecture : la valeur relue doit égaler l'envoi.
+        check = requests.get(
+            _surerank_route(),
+            params={"post_id": post_id, "post_type": "post"},
+            auth=WP_AUTH,
+            headers=HEADERS_WP,
+            timeout=15,
+        )
+        if check.status_code == 200:
+            data = (check.json().get("data") or {}) if isinstance(check.json(), dict) else {}
+            def _norm(value: str) -> str:
+                return re.sub(r"\s+", " ", _html.unescape(str(value or ""))).strip()
+
+            ok = (
+                _norm(data.get("page_title")) == _norm(meta_data["page_title"])
+                and _norm(data.get("page_description")) == _norm(meta_data["page_description"])
+            )
+            print(
+                f"    [SureRank] Meta SEO {'écrite et relue' if ok else 'écrite mais relecture différente'} "
+                f"pour l'article {post_id}."
+            )
+            return ok
+        print(f"    [SureRank] Écriture acceptée, relecture impossible ({check.status_code}) pour l'article {post_id}.")
+        return False
     except Exception as e:
         print(f"    [SureRank] Erreur écriture meta article {post_id} : {e}")
     return False
@@ -493,16 +564,56 @@ def format_seo_title(raw_text: str, max_len: int = TARGET_TITLE_MAX) -> str:
     return ""
 
 
+_META_DANGLING_WORDS = {
+    "aux", "de", "des", "du", "à", "a", "en", "pour", "avec", "sur", "et",
+    "ou", "le", "la", "les", "un", "une", "par", "dans", "qui", "que",
+    "au", "ce", "cette", "ces", "son", "sa", "ses", "leur", "leurs",
+}
+
+
+def _truncate_meta_description(text: str, max_len: int) -> str:
+    """Tronque à la limite sur un mot entier, sans mot-outil pendant.
+
+    Une description coupée en pleine phrase se termine par « … » plutôt
+    que par un mot-outil orphelin (« …flexibilité aux »).
+    """
+    if not text:
+        return text
+    if len(text) <= max_len:
+        return text if text.endswith((".", "!", "?", "…")) else f"{text}."
+    cut = text[: max_len - 1].rstrip()
+    last_space = cut.rfind(" ")
+    if last_space > 0:
+        cut = cut[:last_space].rstrip(" -–—|:;,.")
+    words = cut.split()
+    while words and normalize_text(words[-1]) in _META_DANGLING_WORDS:
+        words.pop()
+    cut = " ".join(words).rstrip(" -–—|:;,.")
+    return f"{cut}…" if cut else text[:max_len].strip()
+
+
 def format_meta_description(raw_text: str, fallback_title: str, max_len: int = MAX_META_LEN) -> str:
-    """Formate une méta-description propre et bornée sans tronquer un mot."""
+    """Formate une méta-description propre : pas de mot-clé collé en tête,
+    pas de troncature en pleine phrase, longueur bornée."""
     cleaned = BeautifulSoup(raw_text or "", "html.parser").get_text()
     cleaned = re.sub(r"\s+", " ", cleaned).replace('"', "").strip()
+    # Retire un préfixe « mot-clé : » collé par le LLM ou un gabarit SEO.
+    kw = (fallback_title or "").strip()
+    if kw:
+        cleaned = re.sub(
+            rf"^{re.escape(kw)}\s*[:\-–—]\s*",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+        if cleaned:
+            cleaned = cleaned[0].upper() + cleaned[1:]
     if len(cleaned) < 110:
         suffix = " Retrouvez toutes les nouveautés automobiles sur AutoDetails."
         cleaned = f"{cleaned}{suffix}".strip() if cleaned else (
             f"Retrouvez l'essentiel sur {fallback_title} : nouveautés, design et technologie automobile sur AutoDetails."
         )
-    return enforce_max_chars(cleaned, max_len)
+    return _truncate_meta_description(cleaned, max_len)
 
 
 def sanitize_tags(raw_tags: list) -> list[str]:
@@ -634,6 +745,46 @@ def extract_json_object(raw_content: str) -> dict:
     raise ValueError("Impossible d'extraire un objet JSON valide depuis la réponse du modèle.")
 
 
+# Modèles Groq self-serve en production (déc. 2026) : les Llama
+# llama-3.1-8b-instant / llama-3.3-70b-versatile sont passés « enterprise »
+# le 16/08/2026 (404 sur les comptes gratuits/développeur, constaté le
+# 17/12/2026). La liste est revérifiée à chaque run via GET /v1/models :
+# un modèle retiré disparaît tout seul de la chaîne au lieu de produire
+# des 404 en boucle.
+GROQ_PREFERRED_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
+_groq_models_cache: list[str] | None = None
+
+
+def groq_models_to_try(groq_key: str) -> list[str]:
+    """Modèles Groq réellement disponibles pour cette clé, par préférence."""
+    global _groq_models_cache
+    if _groq_models_cache is not None:
+        return _groq_models_cache
+    models = list(GROQ_PREFERRED_MODELS)
+    try:
+        res = requests.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {groq_key}"},
+            timeout=15,
+        )
+        if res.status_code == 200:
+            available = {
+                str(m.get("id"))
+                for m in (res.json().get("data") or [])
+                if isinstance(m, dict) and m.get("id")
+            }
+            known = [m for m in GROQ_PREFERRED_MODELS if m in available]
+            if known:
+                models = known
+            print(f"    [Groq] Modèles disponibles pour la clé : {', '.join(models)}")
+        else:
+            print(f"    [Groq] Liste des modèles illisible ({res.status_code}), liste préférée utilisée.")
+    except Exception as exc:
+        print(f"    [Groq] Liste des modèles injoignable ({exc}), liste préférée utilisée.")
+    _groq_models_cache = models
+    return models
+
+
 def call_llm_json(prompt: str) -> str:
     """Appelle OpenRouter en priorité, puis Groq en secours rapide (clés via BrainBot)."""
     openrouter_key = request_key_from_orchestrator("openrouter", OPENROUTER_API_KEY)
@@ -641,19 +792,27 @@ def call_llm_json(prompt: str) -> str:
 
     providers = []
     if openrouter_key:
-        providers.append({
-            "name": "OpenRouter",
-            "url": "https://openrouter.ai/api/v1/chat/completions",
-            "api_key": openrouter_key,
-            "model": "openrouter/free",
-        })
+        # Le routeur « openrouter/free » renvoie parfois un contenu vide :
+        # une seconde tentative suffit en général, Groq reste le filet.
+        for attempt in (1, 2):
+            providers.append({
+                "name": "OpenRouter" if attempt == 1 else "OpenRouter (2e tentative)",
+                "url": "https://openrouter.ai/api/v1/chat/completions",
+                "api_key": openrouter_key,
+                "model": "openrouter/free",
+                "json_mode": True,
+            })
     if groq_key:
-        for groq_model in ("llama-3.1-8b-instant", "openai/gpt-oss-120b", "llama-3.3-70b-versatile"):
+        for groq_model in groq_models_to_try(groq_key):
             providers.append({
                 "name": f"Groq ({groq_model})",
                 "url": "https://api.groq.com/openai/v1/chat/completions",
                 "api_key": groq_key,
                 "model": groq_model,
+                # gpt-oss rejette response_format json_object (400 constaté
+                # le 17/12/2026) : extract_json_object sait lire le JSON
+                # libre, on ne force donc pas le mode JSON sur Groq.
+                "json_mode": False,
             })
 
     if not providers:
@@ -669,16 +828,19 @@ def call_llm_json(prompt: str) -> str:
             payload = {
                 "model": provider["model"],
                 "messages": [{"role": "user", "content": prompt}],
-                "response_format": {"type": "json_object"},
                 "temperature": 0.45,
             }
+            if provider.get("json_mode"):
+                payload["response_format"] = {"type": "json_object"}
             response = requests.post(
                 provider["url"],
                 headers=headers,
                 json=payload,
                 timeout=35,
             )
-            response.raise_for_status()
+            if response.status_code != 200:
+                detail = (response.text or "")[:180].replace("\n", " ")
+                raise RuntimeError(f"HTTP {response.status_code} : {detail}")
             data = response.json()
             choices = data.get("choices") or []
             if not choices:
@@ -1075,6 +1237,24 @@ def rewrite_article_seo(
 
     content_str = call_llm_json(prompt)
     article = extract_json_object(content_str)
+    # Un article trop court perdait le candidat (2 sujets Design écartés le
+    # 17/12/2026) : une seconde rédaction, explicitement plus développée,
+    # avant d'abandonner le sujet.
+    first_body = str(article.get("contenu_html") or "")
+    if first_body and count_html_words(first_body) < MIN_ARTICLE_WORDS:
+        retry_prompt = (
+            prompt
+            + "\n\nIMPORTANT : ta première rédaction était trop courte "
+            f"({count_html_words(first_body)} mots, minimum {MIN_ARTICLE_WORDS}). "
+            "Réécris l'article en le développant nettement : vise 650 à 750 mots, "
+            "avec des paragraphes complets sous chaque sous-titre, sans inventer de faits."
+        )
+        try:
+            retry_article = extract_json_object(call_llm_json(retry_prompt))
+            if count_html_words(str(retry_article.get("contenu_html") or "")) > count_html_words(first_body):
+                article = retry_article
+        except Exception as exc:
+            print(f"    [Rédaction] Seconde tentative impossible : {exc}")
 
     if not article.get("titre_seo") or not article.get("contenu_html"):
         raise ValueError("Champs obligatoires manquants ('titre_seo' ou 'contenu_html').")
@@ -1136,20 +1316,48 @@ def rewrite_article_seo(
     return article
 
 
-def upload_unsplash_image(keyword: str, alt_description: str) -> tuple[int | None, str]:
-    unsplash_key = request_key_from_orchestrator("unsplash", UNSPLASH_ACCESS_KEY)
-    if not unsplash_key:
-        return None, ""
+def _upload_image_bytes(img_data: bytes, filename: str, content_type: str, alt_description: str, caption: str) -> tuple[int | None, str]:
+    """Téléverse une image dans la médiathèque WordPress (alt + légende)."""
+    wp_media_headers = {
+        **HEADERS_WP,
+        "Content-Disposition": f"attachment; filename={filename}",
+        "Content-Type": content_type,
+    }
+    try:
+        media_res = requests.post(
+            f"{WP_URL}/wp-json/wp/v2/media",
+            headers=wp_media_headers,
+            data=img_data,
+            auth=WP_AUTH,
+            timeout=30,
+        )
+        if media_res.status_code == 201:
+            media_json = media_res.json()
+            media_id = media_json["id"]
+            source_url = media_json.get("source_url", "")
+            requests.post(
+                f"{WP_URL}/wp-json/wp/v2/media/{media_id}",
+                json={"alt_text": alt_description, "caption": caption},
+                auth=WP_AUTH,
+                headers=HEADERS_WP,
+                timeout=15,
+            )
+            return media_id, source_url
+        print(f"    [Erreur Upload Média WP {media_res.status_code}] {media_res.text[:200]}")
+    except Exception as e:
+        print(f"    [Erreur Upload Média WP] {e}")
+    return None, ""
 
-    search_url = "https://api.unsplash.com/search/photos"
+
+def _fetch_unsplash_photo(keyword: str, unsplash_key: str) -> tuple[bytes, str, str, str] | None:
+    """Cherche une photo Unsplash ; renvoie (octets, type, nom fichier, légende)."""
     fallbacks = ["electric car", "sports car", "car interior"]
     keywords_to_try = [kw for kw in [keyword, *fallbacks] if kw]
-
     photo = None
     for kw in keywords_to_try:
         try:
             res = requests.get(
-                search_url,
+                "https://api.unsplash.com/search/photos",
                 params={
                     "query": kw,
                     "per_page": 1,
@@ -1165,70 +1373,227 @@ def upload_unsplash_image(keyword: str, alt_description: str) -> tuple[int | Non
                 break
         except Exception as e:
             print(f"    [Avertissement Unsplash '{kw}'] {e}")
-
     if not photo:
-        return None, ""
-
+        return None
     img_url = photo.get("urls", {}).get("regular")
     if not img_url:
-        return None, ""
-
+        return None
     photographer = photo.get("user", {}).get("name", "Unsplash")
     photographer_url = photo.get("user", {}).get("links", {}).get("html", "https://unsplash.com")
     download_location = photo.get("links", {}).get("download_location")
-
     if download_location:
         try:
-            requests.get(
-                download_location,
-                params={"client_id": unsplash_key},
-                timeout=10,
-            )
+            requests.get(download_location, params={"client_id": unsplash_key}, timeout=10)
         except Exception as e:
             print(f"    [Avertissement Unsplash download tracking] {e}")
-
     try:
         img_resp = requests.get(img_url, timeout=20)
         img_resp.raise_for_status()
-        img_data = img_resp.content
     except Exception as e:
         print(f"    [Erreur téléchargement image Unsplash] {e}")
-        return None, ""
+        return None
+    caption = (
+        f'Photo : <a href="{photographer_url}?utm_source=autodetails&utm_medium=referral" '
+        f'target="_blank" rel="noopener">{photographer}</a> / Unsplash'
+    )
+    return img_resp.content, "image/jpeg", "autodetails.jpg", caption
 
-    wp_media_headers = {
-        **HEADERS_WP,
-        "Content-Disposition": "attachment; filename=autodetails.jpg",
-        "Content-Type": "image/jpeg",
-    }
-    try:
-        media_res = requests.post(
-            f"{WP_URL}/wp-json/wp/v2/media",
-            headers=wp_media_headers,
-            data=img_data,
-            auth=WP_AUTH,
-            timeout=30,
-        )
-        if media_res.status_code == 201:
-            media_json = media_res.json()
-            media_id = media_json["id"]
-            source_url = media_json.get("source_url", "")
-            caption = (
-                f'Photo : <a href="{photographer_url}?utm_source=autodetails&utm_medium=referral" '
-                f'target="_blank" rel="noopener">{photographer}</a> / Unsplash'
+
+_WIKIMEDIA_ALLOWED_LICENSES = ("cc0", "public domain", "cc by ", "cc by-sa")
+
+
+def _wikimedia_license_ok(license_name: str) -> bool:
+    """Licences libres réutilisables avec attribution (pas de NC ni ND)."""
+    name = (license_name or "").strip().lower()
+    if "nc" in name or "nd" in name:
+        return False
+    return name.startswith(_WIKIMEDIA_ALLOWED_LICENSES) or name == "cc by"
+
+
+def _fetch_wikimedia_photo(keyword: str) -> tuple[bytes, str, str, str] | None:
+    """Repli sans clé : photo libre Wikimedia Commons (paysage, >= 1000 px).
+
+    Utilisé quand aucune clé Unsplash n'est au coffre brainbot (404
+    « aucune clé disponible » constaté le 17/12/2026 : 5 articles sans
+    image). L'attribution (auteur + licence + lien) part en légende.
+    """
+    fallbacks = ["electric car", "sports car", "car interior"]
+    keywords_to_try = [kw for kw in [keyword, *fallbacks] if kw]
+    for kw in keywords_to_try:
+        try:
+            res = requests.get(
+                "https://commons.wikimedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "format": "json",
+                    "generator": "search",
+                    "gsrsearch": f"filetype:bitmap {kw}",
+                    "gsrnamespace": 6,
+                    "gsrlimit": 12,
+                    "prop": "imageinfo",
+                    "iiprop": "url|size|extmetadata",
+                    "iiurlwidth": 1280,
+                },
+                headers={"User-Agent": "AutoDetailsBot/1.0 (https://www.autodetails.fr)"},
+                timeout=20,
             )
-            requests.post(
-                f"{WP_URL}/wp-json/wp/v2/media/{media_id}",
-                json={"alt_text": alt_description, "caption": caption},
+            res.raise_for_status()
+            pages = (res.json().get("query") or {}).get("pages") or {}
+        except Exception as e:
+            print(f"    [Avertissement Wikimedia '{kw}'] {e}")
+            continue
+        for page in pages.values():
+            infos = page.get("imageinfo") or []
+            if not infos:
+                continue
+            info = infos[0]
+            width = int(info.get("thumbwidth") or info.get("width") or 0)
+            height = int(info.get("thumbheight") or info.get("height") or 0)
+            thumb_url = str(info.get("thumburl") or "").split("?")[0]
+            if width < 1000 or height <= 0 or width <= height or not thumb_url:
+                continue
+            meta = info.get("extmetadata") or {}
+            license_name = str((meta.get("LicenseShortName") or {}).get("value") or "")
+            if not _wikimedia_license_ok(license_name):
+                continue
+            artist_html = str((meta.get("Artist") or {}).get("value") or "Wikimedia Commons")
+            artist = re.sub(r"\s+", " ", BeautifulSoup(artist_html, "html.parser").get_text()).strip() or "Wikimedia Commons"
+            file_page = str(info.get("descriptionurl") or "https://commons.wikimedia.org")
+            try:
+                img_resp = requests.get(
+                    thumb_url,
+                    headers={"User-Agent": "AutoDetailsBot/1.0 (https://www.autodetails.fr)"},
+                    timeout=25,
+                )
+                img_resp.raise_for_status()
+            except Exception as e:
+                print(f"    [Erreur téléchargement image Wikimedia] {e}")
+                continue
+            content_type = (img_resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
+            if content_type not in ("image/jpeg", "image/png", "image/webp"):
+                continue
+            ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[content_type]
+            caption = (
+                f'Photo : <a href="{file_page}" target="_blank" rel="noopener">{artist}</a> '
+                f'/ Wikimedia Commons ({license_name})'
+            )
+            print(f"    [Images] Wikimedia Commons : {page.get('title')} ({license_name}, {width}x{height})")
+            return img_resp.content, content_type, f"autodetails.{ext}", caption
+    return None
+
+
+def upload_featured_image(keyword: str, alt_description: str) -> tuple[int | None, str]:
+    """Image à la une : Unsplash si une clé existe, sinon Wikimedia Commons."""
+    unsplash_key = request_key_from_orchestrator("unsplash", UNSPLASH_ACCESS_KEY)
+    fetched = None
+    source = "aucune"
+    if unsplash_key:
+        fetched = _fetch_unsplash_photo(keyword, unsplash_key)
+        source = "unsplash" if fetched else "aucune"
+    if not fetched:
+        if not unsplash_key:
+            print("    [Images] Pas de clé Unsplash disponible : repli Wikimedia Commons.")
+        fetched = _fetch_wikimedia_photo(keyword)
+        source = "wikimedia" if fetched else "aucune"
+    print(f"    [Images] Source image à la une : {source} (mot-clé '{keyword}')")
+    if not fetched:
+        return None, ""
+    img_data, content_type, filename, caption = fetched
+    return _upload_image_bytes(img_data, filename, content_type, alt_description, caption)
+
+
+def upload_unsplash_image(keyword: str, alt_description: str) -> tuple[int | None, str]:
+    """Compatibilité : ancien nom, délègue à upload_featured_image."""
+    return upload_featured_image(keyword, alt_description)
+
+
+_BACKFILL_KEYWORDS_BY_CATEGORY = {
+    "nouveautes": "electric car",
+    "design": "concept car",
+    "technologie": "electric car charging",
+}
+
+
+def _backfill_keyword_for_post(post: dict, category_slug_by_id: dict[int, str]) -> str:
+    title = BeautifulSoup(
+        str((post.get("title") or {}).get("rendered") or ""), "html.parser"
+    ).get_text()
+    brands = [
+        w for w in re.findall(r"[A-Za-z][A-Za-z0-9-]{2,}", title)
+        if w[0].isupper() and normalize_text(w) not in _TITLE_STOPWORDS
+    ]
+    if brands:
+        return f"{brands[0]} car"
+    for cat_id in post.get("categories") or []:
+        slug = category_slug_by_id.get(int(cat_id))
+        if slug in _BACKFILL_KEYWORDS_BY_CATEGORY:
+            return _BACKFILL_KEYWORDS_BY_CATEGORY[slug]
+    return "electric car"
+
+
+def backfill_missing_featured_images(category_ids: dict, limit: int = 3) -> int:
+    """Ajoute une image aux articles récents publiés sans image à la une.
+
+    Borné (3 par run) et sans risque : ne touche qu'aux articles dont
+    featured_media vaut 0. Guérit les 5 articles du 17/12/2026 publiés
+    sans image (clé Unsplash absente du coffre) en deux runs.
+    """
+    try:
+        res = requests.get(
+            f"{WP_URL}/wp-json/wp/v2/posts",
+            params={
+                "per_page": 12,
+                "status": "publish",
+                "_fields": "id,title,featured_media,categories,slug",
+            },
+            auth=WP_AUTH,
+            headers=HEADERS_WP,
+            timeout=20,
+        )
+        if res.status_code != 200 or not isinstance(res.json(), list):
+            print(f"    [Images] Rattrapage impossible (statut {res.status_code}).")
+            return 0
+        posts = res.json()
+    except Exception as e:
+        print(f"    [Images] Rattrapage impossible : {e}")
+        return 0
+
+    category_slug_by_id = {int(v): k for k, v in (category_ids or {}).items() if v}
+    fixed = 0
+    for post in posts:
+        if fixed >= limit:
+            break
+        if int(post.get("featured_media") or 0) != 0:
+            continue
+        post_id = post.get("id")
+        if not post_id:
+            continue
+        title_text = BeautifulSoup(
+            str((post.get("title") or {}).get("rendered") or ""), "html.parser"
+        ).get_text().strip()
+        keyword = _backfill_keyword_for_post(post, category_slug_by_id)
+        media_id, _media_url = upload_featured_image(keyword, title_text)
+        if not media_id:
+            print(f"    [Images] Article {post_id} toujours sans image (aucune source).")
+            continue
+        try:
+            upd = requests.post(
+                f"{WP_URL}/wp-json/wp/v2/posts/{post_id}",
+                json={"featured_media": media_id},
                 auth=WP_AUTH,
                 headers=HEADERS_WP,
-                timeout=15,
+                timeout=20,
             )
-            return media_id, source_url
-        print(f"    [Erreur Upload Média WP {media_res.status_code}] {media_res.text[:200]}")
-    except Exception as e:
-        print(f"    [Erreur Upload Média WP] {e}")
-    return None, ""
-
+            if upd.status_code == 200 and int(upd.json().get("featured_media") or 0) == int(media_id):
+                fixed += 1
+                print(f"    [Images] Image ajoutée à l'article {post_id} ({post.get('slug')}).")
+            else:
+                print(f"    [Images] Pose de l'image refusée pour l'article {post_id} ({upd.status_code}).")
+        except Exception as e:
+            print(f"    [Images] Pose de l'image impossible pour l'article {post_id} : {e}")
+    if fixed:
+        print(f"    [Images] Rattrapage terminé : {fixed} article(s) illustré(s).")
+    return fixed
 
 _TITLE_STOPWORDS = {
     "dans", "avec", "pour", "chez", "sous", "entre", "apres", "avant",
@@ -1308,11 +1673,14 @@ def collect_ranked_candidates(
             feed = feedparser.parse(resp.content)
         except Exception as e:
             print(f"Erreur lecture flux : {e}")
+            print(f"    [Couverture] {rss_url} : 0 entrée (source inaccessible)")
             continue
 
+        entries = list(feed.entries[:limit_per_feed])
         print(f" -> {len(feed.entries)} articles trouvés")
+        retained_before = len(candidates)
 
-        for entry in feed.entries[:limit_per_feed]:
+        for entry in entries:
             clean_title = clean_source_title(entry.get("title", ""))
             norm_title = normalize_text(clean_title)
             if not clean_title or norm_title in seen_norm_titles:
@@ -1340,6 +1708,11 @@ def collect_ranked_candidates(
                 "category_slug": item_slug,
                 "source_name": source_name_from_entry(entry, rss_url),
             })
+
+        print(
+            f"    [Couverture] {rss_url} : {len(feed.entries)} entrées, "
+            f"{len(candidates) - retained_before} candidat(s) retenu(s)"
+        )
 
     candidates.sort(key=lambda item: item["score"], reverse=True)
     return candidates
@@ -1391,7 +1764,7 @@ def publish_candidate(
 
         focus_keyword = article["focus_keyword"]
         media_alt = f"{focus_keyword} — {article['titre_seo']}"
-        media_id, media_url = upload_unsplash_image(
+        media_id, media_url = upload_featured_image(
             article["mot_cle_photo"],
             media_alt,
         )
@@ -1466,6 +1839,12 @@ def publish_candidate(
 
             existing_titles.append(normalize_text(final_title))
             existing_titles.append(normalize_text(clean_title))
+            # Le slug réel est celui renvoyé par WordPress (il peut différer
+            # du slug demandé) : c'est lui qui doit nourrir l'anti-doublon
+            # et le journal, sinon le log annonce une URL en 404.
+            actual_slug = str(created_post.get("slug") or article.get("slug_url") or "")
+            if actual_slug:
+                PUBLISHED_SLUGS.add(actual_slug)
             if article.get("slug_url"):
                 PUBLISHED_SLUGS.add(article["slug_url"])
             print(
@@ -1473,7 +1852,7 @@ def publish_candidate(
                 f"Article publié dans '{cat_name}' : {final_title} -> {post_url}"
             )
             if post_id:
-                write_surerank_meta(post_id, final_title, article["meta_description"])
+                write_surerank_meta(post_id, final_title, article["meta_description"], focus_keyword)
             indexed_ok, indexnow_status = notify_indexnow(post_url)
             return final_title, cat_name, indexed_ok, indexnow_status
 
@@ -1578,6 +1957,10 @@ def run() -> None:
             return
         done_by_slug[slug] = count
 
+    # Rattrapage images : les articles récents sans image à la une en
+    # reçoivent une (borné, sans effet sur les quotas ni l'anti-doublon).
+    images_backfilled = backfill_missing_featured_images(category_ids)
+
     existing_titles = get_already_published_titles()
     recent_posts = get_recent_posts_for_internal_linking()
     published_items: list[str] = []
@@ -1644,6 +2027,7 @@ def run() -> None:
         "indexnow_statuses": indexnow_statuses,
         "articles": published_items,
         "quotas": quotas_snapshot(done_by_slug),
+        "images_backfilled": images_backfilled,
         "executed_commands": command_names,
     }
     if missing_categories:
