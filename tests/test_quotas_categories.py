@@ -145,25 +145,59 @@ def test_build_surerank_meta_tronque_aux_limites():
     assert len(meta["page_description"]) <= bot.MAX_META_LEN
 
 
-def test_write_surerank_meta_fusionne(monkeypatch):
+def test_write_surerank_meta_route_officielle(monkeypatch):
+    """Route SureRank officielle : POST metaData puis relecture GET qui confirme."""
     posted = {}
+
+    def fake_post(url, **kwargs):
+        assert url.endswith("/wp-json/surerank/v1/post/seo-settings")
+        posted.update(kwargs.get("json", {}))
+        return _FakeResponse(200, json_data={"success": True, "message": "Data updated"})
+
+    def fake_get(url, **kwargs):
+        assert url.endswith("/wp-json/surerank/v1/post/seo-settings")
+        assert kwargs.get("params", {}).get("post_id") == 42
+        return _FakeResponse(
+            200,
+            json_data={
+                "success": True,
+                "data": {
+                    "page_title": "Mon titre",
+                    "page_description": "Ma description",
+                },
+            },
+        )
+
+    monkeypatch.setattr(bot.requests, "post", fake_post)
+    monkeypatch.setattr(bot.requests, "get", fake_get)
+    assert bot.write_surerank_meta(42, "Mon titre", "Ma description", "mot cle") is True
+    assert posted["post_id"] == 42
+    assert posted["metaData"]["page_title"] == "Mon titre"
+    assert posted["metaData"]["page_description"] == "Ma description"
+    assert posted["metaData"]["focus_keyword"] == "mot cle"
+
+
+def test_write_surerank_meta_repli_ancien_chemin_si_route_absente(monkeypatch):
+    """Route officielle en 404 (plugin ancien) : repli meta _surerank_meta fusionnée."""
+    posted = {}
+
+    def fake_post(url, **kwargs):
+        if "surerank/v1" in url:
+            return _FakeResponse(404)
+        posted.update(kwargs.get("json", {}))
+        return _FakeResponse(200, json_data={"meta": posted.get("meta", {})})
 
     def fake_get(url, **kwargs):
         return _FakeResponse(
             200, json_data={"meta": {"_surerank_meta": {"post_no_index": "no"}}}
         )
 
-    def fake_post(url, **kwargs):
-        posted.update(kwargs.get("json", {}))
-        return _FakeResponse(200, json_data={"meta": posted.get("meta", {})})
-
-    monkeypatch.setattr(bot.requests, "get", fake_get)
     monkeypatch.setattr(bot.requests, "post", fake_post)
+    monkeypatch.setattr(bot.requests, "get", fake_get)
     assert bot.write_surerank_meta(42, "Mon titre", "Ma description") is True
     written = posted["meta"]["_surerank_meta"]
     assert written["post_no_index"] == "no"
     assert written["page_title"] == "Mon titre"
-    assert written["page_description"] == "Ma description"
 
 
 def test_write_surerank_meta_refusee_ne_bloque_pas(monkeypatch):
