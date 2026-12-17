@@ -38,6 +38,7 @@ jobs:
           INDEXNOW_KEY: ${{ secrets.INDEXNOW_KEY }}
           INDEXNOW_KEY_LOCATION: ${{ secrets.INDEXNOW_KEY_LOCATION }}
           BRAINBOT_URL: ${{ secrets.BRAINBOT_URL }}
+          BRAINBOT_BOT_TOKEN: ${{ secrets.BRAINBOT_BOT_TOKEN }}
           BRAINBOT_BOT_KEY: autodetails
           ORCHESTRATOR_SECRET: ${{ secrets.ORCHESTRATOR_SECRET }}
           FORCED_SLOT: ${{ github.event.inputs.slot }}
