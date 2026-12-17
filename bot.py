@@ -46,6 +46,7 @@ FORCED_SLOT = os.environ.get("FORCED_SLOT", "auto").strip().lower()
 BRAINBOT_URL = os.environ.get("BRAINBOT_URL", "").strip().rstrip("/")
 BRAINBOT_REPORT_PATH = os.environ.get("BRAINBOT_REPORT_PATH", "/api/report").strip()
 BRAINBOT_BOT_KEY = os.environ.get("BRAINBOT_BOT_KEY", "autodetails").strip()
+BRAINBOT_BOT_TOKEN = os.environ.get("BRAINBOT_BOT_TOKEN", "").strip()
 ORCHESTRATOR_SECRET = os.environ.get("ORCHESTRATOR_SECRET", "").strip()
 BOT_NAME = os.environ.get("BOT_NAME", "bot-autodetails").strip()
 
@@ -370,12 +371,12 @@ def is_bot_active_in_orchestrator() -> bool | None:
 
 def request_key_from_orchestrator(provider: str, fallback_key: str = "") -> str:
     """Récupère une clé API dans le stock central de BrainBot, avec repli sur l'env local."""
-    if BRAINBOT_URL:
+    if BRAINBOT_URL and BRAINBOT_BOT_TOKEN:
         try:
             resp = requests.get(
                 f"{BRAINBOT_URL}/api/bots/request-key",
                 params={"provider": provider, "bot": BRAINBOT_BOT_KEY},
-                headers=_orchestrator_headers(),
+                headers={"X-Bot-Token": BRAINBOT_BOT_TOKEN, "Accept": "application/json"},
                 timeout=15,
             )
             if resp.status_code == 200:
@@ -383,6 +384,7 @@ def request_key_from_orchestrator(provider: str, fallback_key: str = "") -> str:
                 if data.get("status") == "ok" and data.get("key"):
                     print(f"    [Orchestrateur] Clé '{provider}' récupérée depuis BrainBot.")
                     return str(data["key"]).strip()
+            print(f"    [Orchestrateur] Clé '{provider}' refusée par BrainBot (HTTP {resp.status_code}).")
         except Exception as exc:
             print(f"    [Avertissement Orchestrateur] Impossible de récupérer clé '{provider}' : {exc}")
     return (fallback_key or "").strip()
