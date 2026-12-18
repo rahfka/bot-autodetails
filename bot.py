@@ -1421,6 +1421,19 @@ _IMAGE_VEHICLE_TERMS = {
 }
 
 
+def _image_is_vintage(file_title: str) -> bool:
+    """Photo d'époque (avant 1990) : hors sujet pour un magazine d'actualité.
+
+    Le 18/12/2026, une image Wikimedia de 1919 a illustré 3 articles :
+    elle passe le filtre véhicule mais n'a rien à faire sur des nouveautés.
+    """
+    norm = normalize_text(file_title or "")
+    for year in re.findall(r"(?<!\d)(1[89]\d\d|19[0-8]\d)(?!\d)", norm):
+        return True
+    tokens = set(re.split(r"[^a-z0-9]+", norm))
+    return bool(tokens & {"vintage", "antique", "oldtimer", "veteran"})
+
+
 def _image_title_relevant(file_title: str, keyword: str = "") -> bool:
     """Une image Commons doit montrer un véhicule automobile, pas un train.
 
@@ -1432,10 +1445,48 @@ def _image_title_relevant(file_title: str, keyword: str = "") -> bool:
     tokens = set(re.split(r"[^a-z0-9]+", norm))
     if tokens & _IMAGE_REJECT_TERMS:
         return False
+    if _image_is_vintage(file_title):
+        return False
     if tokens & _IMAGE_VEHICLE_TERMS:
         return True
     kw_tokens = {t for t in re.split(r"[^a-z0-9]+", normalize_text(keyword)) if len(t) >= 3}
     return bool(tokens & kw_tokens) or bool(tokens & _KNOWN_CAR_BRANDS)
+
+
+_USED_IMAGE_TITLES_CACHE: set[str] | None = None
+
+
+def _used_image_titles() -> set[str]:
+    """Titres des images déjà en médiathèque WordPress (anti-doublon visuel).
+
+    Le 18/12/2026, la même image a illustré 3 articles du même run : la
+    recherche renvoie le même premier résultat pour des mots-clés voisins.
+    On exclut les titres déjà utilisés (médiathèque récente + run courant).
+    """
+    global _USED_IMAGE_TITLES_CACHE
+    if _USED_IMAGE_TITLES_CACHE is not None:
+        return _USED_IMAGE_TITLES_CACHE
+    titles: set[str] = set()
+    try:
+        res = requests.get(
+            f"{WP_URL}/wp-json/wp/v2/media",
+            params={"per_page": 40, "media_type": "image", "_fields": "title,slug"},
+            auth=WP_AUTH,
+            headers=HEADERS_WP,
+            timeout=20,
+        )
+        if res.status_code == 200 and isinstance(res.json(), list):
+            for media in res.json():
+                title = str((media.get("title") or {}).get("rendered") or "")
+                slug = str(media.get("slug") or "")
+                if title:
+                    titles.add(normalize_text(title))
+                if slug:
+                    titles.add(normalize_text(slug.replace("-", " ")))
+    except Exception as e:
+        print(f"    [Images] Médiathèque illisible, anti-doublon visuel limité au run : {e}")
+    _USED_IMAGE_TITLES_CACHE = titles
+    return titles
 
 
 def _fetch_wikimedia_photo(keyword: str) -> tuple[bytes, str, str, str] | None:
@@ -1471,7 +1522,10 @@ def _fetch_wikimedia_photo(keyword: str) -> tuple[bytes, str, str, str] | None:
             print(f"    [Avertissement Wikimedia '{kw}'] {e}")
             continue
         for page in pages.values():
-            if not _image_title_relevant(str(page.get("title") or ""), kw):
+            page_title = str(page.get("title") or "")
+            if not _image_title_relevant(page_title, kw):
+                continue
+            if normalize_text(page_title) in _used_image_titles():
                 continue
             infos = page.get("imageinfo") or []
             if not infos:
@@ -1483,6 +1537,14 @@ def _fetch_wikimedia_photo(keyword: str) -> tuple[bytes, str, str, str] | None:
             if width < 1000 or height <= 0 or width <= height or not thumb_url:
                 continue
             meta = info.get("extmetadata") or {}
+            # Photo d'époque sans année dans le nom : la date d'origine des
+            # métadonnées Commons la trahit (Detroit Electric, 18/12/2026).
+            date_value = str(
+                (meta.get("DateTimeOriginal") or meta.get("DateTime") or {}).get("value") or ""
+            )
+            year_match = re.search(r"(1[89]\d\d|19[0-8]\d)", date_value)
+            if year_match:
+                continue
             license_name = str((meta.get("LicenseShortName") or {}).get("value") or "")
             if not _wikimedia_license_ok(license_name):
                 continue
@@ -1529,7 +1591,10 @@ def upload_featured_image(keyword: str, alt_description: str) -> tuple[int | Non
     if not fetched:
         return None, ""
     img_data, content_type, filename, caption = fetched
-    return _upload_image_bytes(img_data, filename, content_type, alt_description, caption)
+    media_id, media_url = _upload_image_bytes(img_data, filename, content_type, alt_description, caption)
+    if media_id:
+        _used_image_titles().add(normalize_text(filename))
+    return media_id, media_url
 
 
 def upload_unsplash_image(keyword: str, alt_description: str) -> tuple[int | None, str]:
@@ -1599,6 +1664,7 @@ def backfill_missing_featured_images(category_ids: dict, limit: int = 3) -> int:
         return 0
 
     category_slug_by_id = {int(v): k for k, v in (category_ids or {}).items() if v}
+    seen_media_ids: set[int] = set()
     fixed = 0
     for post in posts:
         if fixed >= limit:
@@ -1609,9 +1675,17 @@ def backfill_missing_featured_images(category_ids: dict, limit: int = 3) -> int:
             media_title = str((embedded.get("title") or {}).get("rendered") or "")
             media_slug = str(embedded.get("slug") or "")
             # Remplacement seulement sur preuve positive hors sujet (train,
-            # épave…) : un titre de média vide ou neutre ne condamne pas.
+            # épave, photo d'époque, doublon visuel) : un titre de média vide
+            # ou neutre ne condamne pas.
             media_tokens = set(re.split(r"[^a-z0-9]+", normalize_text(f"{media_title} {media_slug}")))
-            if not (media_tokens & _IMAGE_REJECT_TERMS):
+            media_id_current = int(post.get("featured_media") or 0)
+            is_duplicate = media_id_current in seen_media_ids
+            seen_media_ids.add(media_id_current)
+            if (
+                not (media_tokens & _IMAGE_REJECT_TERMS)
+                and not _image_is_vintage(f"{media_title} {media_slug}")
+                and not is_duplicate
+            ):
                 continue
             print(f"    [Images] Image hors sujet détectée pour l'article {post.get('id')} : remplacement.")
         post_id = post.get("id")
