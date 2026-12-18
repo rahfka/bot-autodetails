@@ -1453,15 +1453,68 @@ def _image_title_relevant(file_title: str, keyword: str = "") -> bool:
     return bool(tokens & kw_tokens) or bool(tokens & _KNOWN_CAR_BRANDS)
 
 
+def _image_key_tokens(text: str) -> str:
+    """Clé canonique d'une image : jetons alphanumériques joints.
+
+    « File:Detroit_Electric_Car_Mt._Rainier.jpg », le titre WordPress
+    « http://hdl.loc.gov/loc.pnp/ds.08198 » et le slug
+    « http-hdl-loc-gov-loc-pnp-ds-08198-3 » doivent pouvoir se comparer :
+    on ne garde que les jetons, sans « file » ni extension.
+    """
+    tokens = [t for t in re.split(r"[^a-z0-9]+", normalize_text(text or "")) if t]
+    if tokens and tokens[0] == "file":
+        tokens = tokens[1:]
+    if tokens and tokens[-1] in ("jpg", "jpeg", "png", "webp"):
+        tokens = tokens[:-1]
+    return " ".join(tokens)
+
+
+def _media_identity_keys(media: dict) -> set[str]:
+    """Identités comparables d'un média WordPress (anti-doublon visuel).
+
+    Le 18/12/2026, la même photo de 1919 a été téléversée 3 fois sous
+    3 identifiants média différents (34, 40, 46) avec le même titre
+    « http://hdl.loc.gov/loc.pnp/ds.08198 » : comparer les seuls
+    identifiants ne voit pas le doublon. On compare le titre, la base
+    du slug (sans le suffixe -N de WordPress) et le nom de fichier
+    Commons présent dans la légende. Les clés trop génériques
+    (moins de 2 jetons, ex. base de slug « autodetails ») sont écartées
+    pour ne pas confondre des images distinctes.
+    """
+    keys: set[str] = set()
+    title = str(((media or {}).get("title") or {}).get("rendered") or "")
+    title_key = _image_key_tokens(title)
+    if len(title_key.split()) >= 2:
+        keys.add(title_key)
+    slug = str((media or {}).get("slug") or "")
+    # Un seul suffixe -N retiré (celui ajouté par WordPress aux doublons) :
+    # « …-ds-08198-3 » et « …-ds-08198 » donnent la même base, sans
+    # confondre deux pièces LOC différentes (08198 contre un autre numéro).
+    slug_base = re.sub(r"-\d+$", "", slug)
+    slug_key = _image_key_tokens(slug_base.replace("-", " "))
+    if len(slug_key.split()) >= 3:
+        keys.add(slug_key)
+    caption = str(((media or {}).get("caption") or {}).get("rendered") or "")
+    match = re.search(r"/wiki/File:([^\"'<> ]+)", caption)
+    if match:
+        filename = unquote(match.group(1)).replace("_", " ")
+        caption_key = _image_key_tokens(filename)
+        if len(caption_key.split()) >= 2:
+            keys.add(caption_key)
+    return keys
+
+
 _USED_IMAGE_TITLES_CACHE: set[str] | None = None
 
 
 def _used_image_titles() -> set[str]:
-    """Titres des images déjà en médiathèque WordPress (anti-doublon visuel).
+    """Identités des images déjà en médiathèque WordPress (anti-doublon).
 
     Le 18/12/2026, la même image a illustré 3 articles du même run : la
     recherche renvoie le même premier résultat pour des mots-clés voisins.
-    On exclut les titres déjà utilisés (médiathèque récente + run courant).
+    On exclut les images déjà utilisées (médiathèque récente + run
+    courant), comparées par leurs clés canoniques (titre, slug,
+    fichier Commons de la légende).
     """
     global _USED_IMAGE_TITLES_CACHE
     if _USED_IMAGE_TITLES_CACHE is not None:
@@ -1470,19 +1523,14 @@ def _used_image_titles() -> set[str]:
     try:
         res = requests.get(
             f"{WP_URL}/wp-json/wp/v2/media",
-            params={"per_page": 40, "media_type": "image", "_fields": "title,slug"},
+            params={"per_page": 40, "media_type": "image", "_fields": "title,slug,caption"},
             auth=WP_AUTH,
             headers=HEADERS_WP,
             timeout=20,
         )
         if res.status_code == 200 and isinstance(res.json(), list):
             for media in res.json():
-                title = str((media.get("title") or {}).get("rendered") or "")
-                slug = str(media.get("slug") or "")
-                if title:
-                    titles.add(normalize_text(title))
-                if slug:
-                    titles.add(normalize_text(slug.replace("-", " ")))
+                titles.update(_media_identity_keys(media))
     except Exception as e:
         print(f"    [Images] Médiathèque illisible, anti-doublon visuel limité au run : {e}")
     _USED_IMAGE_TITLES_CACHE = titles
@@ -1525,7 +1573,7 @@ def _fetch_wikimedia_photo(keyword: str) -> tuple[bytes, str, str, str] | None:
             page_title = str(page.get("title") or "")
             if not _image_title_relevant(page_title, kw):
                 continue
-            if normalize_text(page_title) in _used_image_titles():
+            if _image_key_tokens(page_title) in _used_image_titles():
                 continue
             infos = page.get("imageinfo") or []
             if not infos:
@@ -1593,7 +1641,9 @@ def upload_featured_image(keyword: str, alt_description: str) -> tuple[int | Non
     img_data, content_type, filename, caption = fetched
     media_id, media_url = _upload_image_bytes(img_data, filename, content_type, alt_description, caption)
     if media_id:
-        _used_image_titles().add(normalize_text(filename))
+        _used_image_titles().update(
+            _media_identity_keys({"caption": {"rendered": caption}})
+        )
     return media_id, media_url
 
 
@@ -1648,7 +1698,10 @@ def backfill_missing_featured_images(category_ids: dict, limit: int = 3) -> int:
             params={
                 "per_page": 12,
                 "status": "publish",
-                "_fields": "id,title,featured_media,categories,slug,_embedded",
+                # Pas de "_fields" ici : WordPress retire alors "_embedded"
+                # de la réponse (vérifié en direct le 18/12/2026), et le
+                # rattrapage ne voyait ni le titre ni le slug du média —
+                # les remplacements hors sujet ne se déclenchaient jamais.
                 "_embed": "wp:featuredmedia",
             },
             auth=WP_AUTH,
@@ -1664,6 +1717,18 @@ def backfill_missing_featured_images(category_ids: dict, limit: int = 3) -> int:
         return 0
 
     category_slug_by_id = {int(v): k for k, v in (category_ids or {}).items() if v}
+    # Doublons visuels : la même image téléversée plusieurs fois porte des
+    # identifiants média différents mais le même titre (18/12/2026, médias
+    # 34/40/46). On compte les identités sur tous les articles récents et
+    # on remplace toutes les occurrences, y compris la première.
+    identity_counts: dict[str, int] = {}
+    for post in posts:
+        if int(post.get("featured_media") or 0) == 0:
+            continue
+        embedded = ((post.get("_embedded") or {}).get("wp:featuredmedia") or [{}])[0]
+        for key in _media_identity_keys(embedded):
+            identity_counts[key] = identity_counts.get(key, 0) + 1
+    duplicate_keys = {k for k, n in identity_counts.items() if n >= 2}
     seen_media_ids: set[int] = set()
     fixed = 0
     for post in posts:
@@ -1674,17 +1739,35 @@ def backfill_missing_featured_images(category_ids: dict, limit: int = 3) -> int:
             embedded = ((post.get("_embedded") or {}).get("wp:featuredmedia") or [{}])[0]
             media_title = str((embedded.get("title") or {}).get("rendered") or "")
             media_slug = str(embedded.get("slug") or "")
+            media_caption = str((embedded.get("caption") or {}).get("rendered") or "")
+            caption_file = ""
+            match = re.search(r"/wiki/File:([^\"'<> ]+)", media_caption)
+            if match:
+                caption_file = unquote(match.group(1)).replace("_", " ")
+            media_text = f"{media_title} {media_slug} {caption_file}"
             # Remplacement seulement sur preuve positive hors sujet (train,
             # épave, photo d'époque, doublon visuel) : un titre de média vide
             # ou neutre ne condamne pas.
-            media_tokens = set(re.split(r"[^a-z0-9]+", normalize_text(f"{media_title} {media_slug}")))
+            media_tokens = set(re.split(r"[^a-z0-9]+", normalize_text(media_text)))
             media_id_current = int(post.get("featured_media") or 0)
-            is_duplicate = media_id_current in seen_media_ids
+            is_duplicate = (
+                media_id_current in seen_media_ids
+                or bool(_media_identity_keys(embedded) & duplicate_keys)
+            )
             seen_media_ids.add(media_id_current)
+            # Le nom de fichier Commons de la légende est une preuve
+            # positive : « DD51 PP SalonCar… » (un train, article 16 du
+            # 17/12/2026) ne contient aucun terme de rejet mais ne montre
+            # aucun véhicule. Sans fichier Commons en légende (Unsplash),
+            # on ne condamne pas sur ce critère.
+            caption_irrelevant = bool(caption_file) and not _image_title_relevant(
+                caption_file, _backfill_keyword_for_post(post, category_slug_by_id)
+            )
             if (
                 not (media_tokens & _IMAGE_REJECT_TERMS)
-                and not _image_is_vintage(f"{media_title} {media_slug}")
+                and not _image_is_vintage(media_text)
                 and not is_duplicate
+                and not caption_irrelevant
             ):
                 continue
             print(f"    [Images] Image hors sujet détectée pour l'article {post.get('id')} : remplacement.")
