@@ -1608,7 +1608,10 @@ def backfill_missing_featured_images(category_ids: dict, limit: int = 3) -> int:
             embedded = ((post.get("_embedded") or {}).get("wp:featuredmedia") or [{}])[0]
             media_title = str((embedded.get("title") or {}).get("rendered") or "")
             media_slug = str(embedded.get("slug") or "")
-            if _image_title_relevant(f"{media_title} {media_slug}"):
+            # Remplacement seulement sur preuve positive hors sujet (train,
+            # épave…) : un titre de média vide ou neutre ne condamne pas.
+            media_tokens = set(re.split(r"[^a-z0-9]+", normalize_text(f"{media_title} {media_slug}")))
+            if not (media_tokens & _IMAGE_REJECT_TERMS):
                 continue
             print(f"    [Images] Image hors sujet détectée pour l'article {post.get('id')} : remplacement.")
         post_id = post.get("id")
