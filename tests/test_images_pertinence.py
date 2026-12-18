@@ -25,3 +25,9 @@ def test_motcle_marque_sans_salon():
     assert bot._backfill_keyword_for_post(post, {3: "design"}) == "concept car"
     post2 = {"title": {"rendered": "Le nouveau SUV électrique Volkswagen cartonne en Chine"}, "categories": [2]}
     assert bot._backfill_keyword_for_post(post2, {2: "nouveautes"}) == "Volkswagen car"
+
+
+def test_image_1919_rejetee():
+    assert bot._image_is_vintage("File:1919 Ford Model T touring car.jpg")
+    assert not bot._image_title_relevant("File:1919 Ford Model T touring car.jpg", "electric car")
+    assert not bot._image_is_vintage("File:2024 Volkswagen ID.4 electric car.jpg")
