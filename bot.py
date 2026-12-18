@@ -1431,6 +1431,13 @@ def _image_is_vintage(file_title: str) -> bool:
     for year in re.findall(r"(?<!\d)(1[89]\d\d|19[0-8]\d)(?!\d)", norm):
         return True
     tokens = set(re.split(r"[^a-z0-9]+", norm))
+    # Archives Library of Congress (identifiants « hdl.loc.gov/loc.pnp/... ») :
+    # la photo Detroit Electric de 1919 de l'article 10 a échappé au
+    # rattrapage le 18/12/2026 — son titre média est une URL d'archive sans
+    # année lisible, et une fois les doublons guéris elle n'était plus un
+    # doublon. Une archive LOC est par nature une photo d'époque.
+    if {"hdl", "loc", "gov"} <= tokens or {"loc", "pnp"} <= tokens:
+        return True
     return bool(tokens & {"vintage", "antique", "oldtimer", "veteran"})
 
 
