@@ -224,3 +224,11 @@ def test_slug_reel_wordpress_memorise(monkeypatch):
     title, _cat, _ok, _status = bot.publish_candidate(item, [], [], {"nouveautes": 2})
     assert title is not None
     assert "suv-electrique-volkswagen-chine" in bot.PUBLISHED_SLUGS
+
+
+def test_image_archive_loc_est_vintage():
+    # Article 10 du 18/12/2026 : titre média = URL d'archive LOC, sans année.
+    assert bot._image_is_vintage("http://hdl.loc.gov/loc.pnp/ds.08198")
+    assert bot._image_is_vintage("http-hdl-loc-gov-loc-pnp-ds-08198-3")
+    assert not bot._image_is_vintage("Xiaomi SU7 electric SUV 2026")
+    assert not bot._image_is_vintage("Opel Astra rallye moderne")
