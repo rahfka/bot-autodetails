@@ -1410,6 +1410,34 @@ def _wikimedia_license_ok(license_name: str) -> bool:
     return name.startswith(_WIKIMEDIA_ALLOWED_LICENSES) or name == "cc by"
 
 
+_IMAGE_REJECT_TERMS = {
+    "train", "railway", "railroad", "locomotive", "wagon", "tram", "metro",
+    "subway", "bus", "truck", "abandoned", "rust", "wreck", "junkyard",
+    "scrapyard", "derelict", "bicycle", "motorcycle", "airplane", "boat",
+}
+_IMAGE_VEHICLE_TERMS = {
+    "car", "automobile", "vehicle", "suv", "sedan", "hatchback", "coupe",
+    "convertible", "electric", "ev", "concept",
+}
+
+
+def _image_title_relevant(file_title: str, keyword: str = "") -> bool:
+    """Une image Commons doit montrer un véhicule automobile, pas un train.
+
+    « Salon car » a ramené un wagon (SalonCar Naniwa) et « Voitures car »
+    une épave abandonnée le 17/12/2026. On rejette les termes ferroviaires
+    et d'épave, et on exige un terme véhicule ou un mot du mot-clé.
+    """
+    norm = normalize_text(file_title or "")
+    tokens = set(re.split(r"[^a-z0-9]+", norm))
+    if tokens & _IMAGE_REJECT_TERMS:
+        return False
+    if tokens & _IMAGE_VEHICLE_TERMS:
+        return True
+    kw_tokens = {t for t in re.split(r"[^a-z0-9]+", normalize_text(keyword)) if len(t) >= 3}
+    return bool(tokens & kw_tokens) or bool(tokens & _KNOWN_CAR_BRANDS)
+
+
 def _fetch_wikimedia_photo(keyword: str) -> tuple[bytes, str, str, str] | None:
     """Repli sans clé : photo libre Wikimedia Commons (paysage, >= 1000 px).
 
@@ -1443,6 +1471,8 @@ def _fetch_wikimedia_photo(keyword: str) -> tuple[bytes, str, str, str] | None:
             print(f"    [Avertissement Wikimedia '{kw}'] {e}")
             continue
         for page in pages.values():
+            if not _image_title_relevant(str(page.get("title") or ""), kw):
+                continue
             infos = page.get("imageinfo") or []
             if not infos:
                 continue
@@ -1514,16 +1544,25 @@ _BACKFILL_KEYWORDS_BY_CATEGORY = {
 }
 
 
+_KNOWN_CAR_BRANDS = {
+    "volkswagen", "renault", "peugeot", "citroen", "dacia", "toyota", "tesla",
+    "xiaomi", "byd", "hyundai", "kia", "bmw", "mercedes", "audi", "ford",
+    "nissan", "stellantis", "fiat", "opel", "skoda", "seat", "cupra",
+    "porsche", "ferrari", "lamborghini", "maserati", "alpine", "bugatti",
+    "honda", "mazda", "volvo", "polestar", "rivian", "lucid", "nio",
+    "xpeng", "mg", "jeep", "land", "range", "mini", "smart", "leapmotor",
+}
+
+
 def _backfill_keyword_for_post(post: dict, category_slug_by_id: dict[int, str]) -> str:
     title = BeautifulSoup(
         str((post.get("title") or {}).get("rendered") or ""), "html.parser"
     ).get_text()
-    brands = [
-        w for w in re.findall(r"[A-Za-z][A-Za-z0-9-]{2,}", title)
-        if w[0].isupper() and normalize_text(w) not in _TITLE_STOPWORDS
-    ]
-    if brands:
-        return f"{brands[0]} car"
+    # Marque connue uniquement : « Salon car » a ramené un wagon de train et
+    # « Voitures car » une épave le 17/12/2026 (mots génériques capitalisés).
+    for w in re.findall(r"[A-Za-z][A-Za-z0-9-]{1,}", title):
+        if normalize_text(w) in _KNOWN_CAR_BRANDS:
+            return f"{w} car"
     for cat_id in post.get("categories") or []:
         slug = category_slug_by_id.get(int(cat_id))
         if slug in _BACKFILL_KEYWORDS_BY_CATEGORY:
@@ -1544,7 +1583,8 @@ def backfill_missing_featured_images(category_ids: dict, limit: int = 3) -> int:
             params={
                 "per_page": 12,
                 "status": "publish",
-                "_fields": "id,title,featured_media,categories,slug",
+                "_fields": "id,title,featured_media,categories,slug,_embedded",
+                "_embed": "wp:featuredmedia",
             },
             auth=WP_AUTH,
             headers=HEADERS_WP,
@@ -1564,7 +1604,16 @@ def backfill_missing_featured_images(category_ids: dict, limit: int = 3) -> int:
         if fixed >= limit:
             break
         if int(post.get("featured_media") or 0) != 0:
-            continue
+            # Image présente mais hors sujet (train, épave…) : on la remplace.
+            embedded = ((post.get("_embedded") or {}).get("wp:featuredmedia") or [{}])[0]
+            media_title = str((embedded.get("title") or {}).get("rendered") or "")
+            media_slug = str(embedded.get("slug") or "")
+            # Remplacement seulement sur preuve positive hors sujet (train,
+            # épave…) : un titre de média vide ou neutre ne condamne pas.
+            media_tokens = set(re.split(r"[^a-z0-9]+", normalize_text(f"{media_title} {media_slug}")))
+            if not (media_tokens & _IMAGE_REJECT_TERMS):
+                continue
+            print(f"    [Images] Image hors sujet détectée pour l'article {post.get('id')} : remplacement.")
         post_id = post.get("id")
         if not post_id:
             continue
