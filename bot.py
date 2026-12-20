@@ -368,8 +368,8 @@ def write_surerank_meta(
     return False
 
 
-WP_HEALTH_ATTEMPTS = 4
-WP_HEALTH_BACKOFF_S = (5, 10, 20)
+WP_HEALTH_ATTEMPTS = 7
+WP_HEALTH_BACKOFF_S = (5, 10, 20, 40, 80, 120)
 
 
 def check_wp_api_health(
@@ -387,6 +387,12 @@ def check_wp_api_health(
     donc avec attente progressive, et on ne suspend la publication que si
     toutes les tentatives échouent. Les réponses 4xx ne sont pas réessayées :
     elles ne guérissent pas en attendant.
+
+    Fenêtre allongée (20/12/2026, run de 15:00) : les 4 tentatives de la
+    première version ont toutes échoué — l'hébergement est resté injoignable
+    depuis GitHub plus longtemps que la fenêtre (~75 s). 7 tentatives avec
+    attente progressive 5/10/20/40/80/120 s couvrent ~6 minutes, largement
+    dans le budget d'un run (les créneaux sont espacés de 2 h).
     """
     last = "erreur_reseau: aucune tentative"
     for attempt in range(1, attempts + 1):
