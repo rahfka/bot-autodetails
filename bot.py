@@ -22,6 +22,7 @@ import html as _html
 import json
 import os
 import re
+import time
 import unicodedata
 from urllib.parse import parse_qs, unquote, urlparse
 from zoneinfo import ZoneInfo
@@ -367,19 +368,54 @@ def write_surerank_meta(
     return False
 
 
-def check_wp_api_health() -> tuple[bool, str]:
+WP_HEALTH_ATTEMPTS = 4
+WP_HEALTH_BACKOFF_S = (5, 10, 20)
+
+
+def check_wp_api_health(
+    attempts: int = WP_HEALTH_ATTEMPTS, sleep=time.sleep
+) -> tuple[bool, str]:
     """Vérifie que l'API REST WordPress répond (200 sur /wp-json/).
 
     Sans elle, le bot ne peut ni vérifier les doublons ni publier : mieux vaut
     le signaler franchement à brainbot que terminer en « succès » silencieux.
+
+    Réessais bornés (20/12/2026) : depuis les serveurs GitHub, la connexion
+    vers l'hébergement échoue par intermittence en ConnectTimeout alors que
+    le site répond en ~1 s depuis ailleurs (4 runs perdus le 20/12, dont le
+    dispatch de 07:00). Une seule tentative annulait tout le run ; on réessaie
+    donc avec attente progressive, et on ne suspend la publication que si
+    toutes les tentatives échouent. Les réponses 4xx ne sont pas réessayées :
+    elles ne guérissent pas en attendant.
     """
-    try:
-        res = requests.get(f"{WP_URL}/wp-json/", headers=HEADERS_WP, timeout=15)
-        if res.status_code == 200:
-            return True, "ok"
-        return False, f"http_{res.status_code}"
-    except Exception as e:
-        return False, f"erreur_reseau: {e}"
+    last = "erreur_reseau: aucune tentative"
+    for attempt in range(1, attempts + 1):
+        try:
+            res = requests.get(
+                f"{WP_URL}/wp-json/", headers=HEADERS_WP, timeout=(10, 20)
+            )
+            if res.status_code == 200:
+                if attempt > 1:
+                    print(
+                        f"    [Site] API WordPress joignable à la tentative "
+                        f"{attempt}/{attempts}."
+                    )
+                return True, "ok"
+            last = f"http_{res.status_code}"
+            if res.status_code < 500:
+                return False, last
+        except Exception as e:
+            last = f"erreur_reseau: {e}"
+        if attempt < attempts:
+            wait = WP_HEALTH_BACKOFF_S[
+                min(attempt - 1, len(WP_HEALTH_BACKOFF_S) - 1)
+            ]
+            print(
+                f"    [Site] API WordPress injoignable (tentative "
+                f"{attempt}/{attempts} : {last}) — nouvel essai dans {wait} s."
+            )
+            sleep(wait)
+    return False, last
 
 
 def count_posts_since(since_iso: str, category_id: int | None = None) -> int | None:
