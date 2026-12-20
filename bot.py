@@ -2033,6 +2033,54 @@ def backfill_missing_featured_images(category_ids: dict, limit: int = 3) -> int:
     return fixed
 
 
+def repair_article_schemas(content: str) -> str:
+    """Répare les schémas JSON-LD d'un article (idempotent).
+
+    Bug du 20/12/2026 : le remplacement du schéma NewsArticle provisoire
+    écrasait le script FAQPage (premier dans le contenu) et dupliquait
+    le NewsArticle. Réparation : ne garder qu'un script NewsArticle,
+    et reconstruire le FAQPage depuis la FAQ visible si elle existe
+    sans son balisage.
+    """
+    scripts = re.findall(
+        r'<script type="application/ld\+json">.*?</script>', content, flags=re.DOTALL
+    )
+    news = [s for s in scripts if '"NewsArticle"' in s]
+    repaired = content
+    if len(news) > 1:
+        for extra in news[1:]:
+            repaired = repaired.replace(extra, "", 1)
+    if '"FAQPage"' not in repaired and "Questions fréquentes" in repaired:
+        soup = BeautifulSoup(repaired, "html.parser")
+        faq = []
+        heading = soup.find(lambda t: t.name in ("h2", "h3") and "Questions fréquentes" in t.get_text())
+        if heading is not None:
+            for h3 in heading.find_all_next("h3", limit=5):
+                question = h3.get_text(" ", strip=True)
+                answer_tag = h3.find_next_sibling("p")
+                answer = answer_tag.get_text(" ", strip=True) if answer_tag else ""
+                if question and answer:
+                    faq.append({"question": question, "answer": answer})
+        if faq:
+            schema_obj = {
+                "@context": "https://schema.org",
+                "@type": "FAQPage",
+                "mainEntity": [
+                    {
+                        "@type": "Question",
+                        "name": item["question"],
+                        "acceptedAnswer": {"@type": "Answer", "text": item["answer"]},
+                    }
+                    for item in faq
+                ],
+            }
+            repaired += (
+                f'\n<script type="application/ld+json">'
+                f'{json.dumps(schema_obj, ensure_ascii=False)}</script>'
+            )
+    return repaired
+
+
 def backfill_seo_enrichment(limit: int = 3) -> int:
     """Rattrapage borné : liens internes + FAQ sur les articles déjà publiés.
 
@@ -2090,11 +2138,15 @@ def backfill_seo_enrichment(limit: int = 3) -> int:
         guides = detect_parts_guides(f"{title} {plain}")
         missing_guides = [g for g in guides if g["url"] not in content]
         if SEO_ENRICH_MARKER in content:
-            # Article déjà enrichi : seul le bloc guides peut manquer.
-            if not missing_guides:
+            # Article déjà enrichi : bloc guides manquant ou schémas
+            # JSON-LD à réparer (bug du 20/12 : FAQPage écrasé).
+            repaired = repair_article_schemas(content)
+            if not missing_guides and repaired == content:
                 continue
-            new_content = f"{content}\n{build_guides_block(missing_guides)}"
-            verify_marker = GUIDES_MARKER
+            new_content = repaired
+            if missing_guides:
+                new_content = f"{new_content}\n{build_guides_block(missing_guides)}"
+            verify_marker = GUIDES_MARKER if missing_guides else '"FAQPage"'
         else:
             cats = post.get("categories") or []
             related = select_related_posts(
@@ -2368,10 +2420,13 @@ def publish_candidate(
                 article["mots_cles_seo"],
                 image_url=media_url,
             )
-            # count=1 : seul le schéma NewsArticle provisoire est remplacé ;
-            # le balisage FAQPage ajouté par l'enrichissement SEO doit rester.
+            # Ne remplacer QUE le script NewsArticle provisoire : le
+            # balisage FAQPage (ajouté par l'enrichissement SEO, placé
+            # avant le schéma NewsArticle dans le contenu) doit rester.
+            # Bug du 20/12 : un count=1 sur le premier script remplaçait
+            # le FAQPage et dupliquait le NewsArticle.
             final_content = re.sub(
-                r'<script type="application/ld\+json">.*?</script>',
+                r'<script type="application/ld\+json">(?:(?!</script>).)*?"NewsArticle"(?:(?!</script>).)*?</script>',
                 updated_html,
                 content_with_source,
                 count=1,
