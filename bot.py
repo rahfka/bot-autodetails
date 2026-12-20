@@ -751,16 +751,76 @@ def select_related_posts(
     return (same_cat + others)[:limit]
 
 
-def build_internal_links_block(related: list[dict]) -> str:
-    """Bloc « À lire aussi » déterministe (titres échappés, liens absolus)."""
-    if not related:
-        return ""
-    items = "\n".join(
+def build_internal_links_block(related: list[dict], guides: list[dict] | None = None) -> str:
+    """Bloc « À lire aussi » déterministe (titres échappés, liens absolus).
+
+    Les guides pièces pertinents (détectés par mots-clés du sujet) sont
+    ajoutés en fin de bloc : ils reçoivent ainsi des liens internes dès
+    la publication, avant même l'activation de l'affiliation."""
+    items = [
         f'<li><a href="{_html.escape(str(p["link"]), quote=True)}">'
         f'{_html.escape(str(p["title"]))}</a></li>'
         for p in related
+    ]
+    for g in guides or []:
+        items.append(
+            f'<li><a href="{_html.escape(str(g["url"]), quote=True)}">'
+            f'Guide : {_html.escape(str(g["label"]))} — bien choisir et comparer les prix</a></li>'
+        )
+    if not items:
+        return ""
+    return "<h2>À lire aussi</h2>\n<ul>\n" + "\n".join(items) + "\n</ul>"
+
+
+# Pages guides pièces publiées le 20/12/2026 (freinage 96, batteries 98,
+# filtration 100, essuie-glaces 102, amortisseurs 104). Mots-clés en
+# forme normalisée (sans accents), appariés par jeton entier.
+PARTS_GUIDES = [
+    {"slug": "freinage", "label": "Freinage",
+     "keywords": {"frein", "freins", "freinage", "plaquette", "plaquettes", "etrier", "etriers"}},
+    {"slug": "batteries", "label": "Batteries",
+     "keywords": {"batterie", "batteries", "accumulateur", "accumulateurs"}},
+    {"slug": "filtration", "label": "Filtration",
+     "keywords": {"filtre", "filtres", "filtration", "habitacle"}},
+    {"slug": "essuie-glaces", "label": "Essuie-glaces",
+     "keywords": {"essuie", "balai", "balais", "glaces"}},
+    {"slug": "amortisseurs", "label": "Amortisseurs",
+     "keywords": {"amortisseur", "amortisseurs", "suspension", "suspensions", "coupelle", "coupelles"}},
+]
+
+
+def detect_parts_guides(text: str, max_guides: int = 2) -> list[dict]:
+    """Guides pièces pertinents pour un texte (titre + contenu).
+
+    Appariement par jeton entier sur texte normalisé : « batterie »
+    dans un article VE renvoie au guide Batteries. Au plus 2 guides,
+    dans l'ordre de PARTS_GUIDES."""
+    tokens = set(re.split(r"[^a-z0-9]+", normalize_text(text or "")))
+    out = []
+    for guide in PARTS_GUIDES:
+        if tokens & guide["keywords"]:
+            out.append({
+                "slug": guide["slug"],
+                "label": guide["label"],
+                "url": f"https://www.autodetails.fr/{guide['slug']}/",
+            })
+        if len(out) >= max_guides:
+            break
+    return out
+
+
+GUIDES_MARKER = "<!-- autodetails-guides-v1 -->"
+
+
+def build_guides_block(guides: list[dict]) -> str:
+    if not guides:
+        return ""
+    items = "\n".join(
+        f'<li><a href="{_html.escape(str(g["url"]), quote=True)}">'
+        f'Guide : {_html.escape(str(g["label"]))} — bien choisir et comparer les prix</a></li>'
+        for g in guides
     )
-    return f"<h2>À lire aussi</h2>\n<ul>\n{items}\n</ul>"
+    return f"{GUIDES_MARKER}\n<h2>Nos guides pièces</h2>\n<ul>\n{items}\n</ul>"
 
 
 def sanitize_faq(raw: object) -> list[dict]:
@@ -815,12 +875,19 @@ def build_faq_block(faq: list[dict]) -> str:
     return "\n".join(parts)
 
 
-def enrich_article_html(html_content: str, related: list[dict], faq: list[dict]) -> str:
+def enrich_article_html(
+    html_content: str,
+    related: list[dict],
+    faq: list[dict],
+    guides: list[dict] | None = None,
+) -> str:
     """Ajoute liens internes + FAQ en fin d'article, une seule fois."""
     content = (html_content or "").strip()
     if SEO_ENRICH_MARKER in content:
         return content
-    blocks = [b for b in (build_internal_links_block(related), build_faq_block(faq)) if b]
+    blocks = [
+        b for b in (build_internal_links_block(related, guides), build_faq_block(faq)) if b
+    ]
     if not blocks:
         return content
     return f"{content}\n{SEO_ENRICH_MARKER}\n" + "\n".join(blocks)
@@ -1442,7 +1509,10 @@ def rewrite_article_seo(
             BeautifulSoup(body_html, "html.parser").get_text(" ", strip=True),
         )
     related = select_related_posts(recent_posts, limit=3)
-    body_html = enrich_article_html(body_html, related, faq)
+    guides = detect_parts_guides(
+        f"{seo_title} " + BeautifulSoup(body_html, "html.parser").get_text(" ", strip=True)
+    )
+    body_html = enrich_article_html(body_html, related, faq, guides)
     word_count = count_html_words(body_html)
     if word_count < MIN_ARTICLE_WORDS:
         raise ValueError(f"Article généré trop court ({word_count} mots < {MIN_ARTICLE_WORDS}).")
@@ -2008,7 +2078,7 @@ def backfill_seo_enrichment(limit: int = 3) -> int:
         if fixed >= limit:
             break
         content = str((post.get("content") or {}).get("rendered") or "")
-        if SEO_ENRICH_MARKER in content or not content:
+        if not content:
             continue
         post_id = post.get("id")
         if not post_id:
@@ -2016,16 +2086,26 @@ def backfill_seo_enrichment(limit: int = 3) -> int:
         title = BeautifulSoup(
             str((post.get("title") or {}).get("rendered") or ""), "html.parser"
         ).get_text().strip()
-        cats = post.get("categories") or []
-        related = select_related_posts(
-            pool, category_id=cats[0] if cats else None, exclude_id=post_id, limit=3
-        )
         plain = BeautifulSoup(content, "html.parser").get_text(" ", strip=True)
-        faq = generate_faq_for_article(title, plain)
-        if not related and not faq:
-            print(f"    [SEO] Article {post_id} : rien à ajouter (ni liens ni FAQ).")
-            continue
-        new_content = enrich_article_html(content, related, faq)
+        guides = detect_parts_guides(f"{title} {plain}")
+        missing_guides = [g for g in guides if g["url"] not in content]
+        if SEO_ENRICH_MARKER in content:
+            # Article déjà enrichi : seul le bloc guides peut manquer.
+            if not missing_guides:
+                continue
+            new_content = f"{content}\n{build_guides_block(missing_guides)}"
+            verify_marker = GUIDES_MARKER
+        else:
+            cats = post.get("categories") or []
+            related = select_related_posts(
+                pool, category_id=cats[0] if cats else None, exclude_id=post_id, limit=3
+            )
+            faq = generate_faq_for_article(title, plain)
+            if not related and not faq and not guides:
+                print(f"    [SEO] Article {post_id} : rien à ajouter (ni liens ni FAQ).")
+                continue
+            new_content = enrich_article_html(content, related, faq, guides)
+            verify_marker = SEO_ENRICH_MARKER
         if new_content == content:
             continue
         try:
@@ -2048,11 +2128,11 @@ def backfill_seo_enrichment(limit: int = 3) -> int:
             )
             confirmed = (
                 check.status_code == 200
-                and SEO_ENRICH_MARKER in str((check.json().get("content") or {}).get("rendered") or "")
+                and verify_marker in str((check.json().get("content") or {}).get("rendered") or "")
             )
             if confirmed:
                 fixed += 1
-                print(f"    [SEO] Article {post_id} enrichi ({len(related)} liens, {len(faq)} FAQ).")
+                print(f"    [SEO] Article {post_id} enrichi (guides pièces : {len(missing_guides)}).")
             else:
                 print(f"    [SEO] Article {post_id} : écriture non confirmée à la relecture.")
         except Exception as e:
