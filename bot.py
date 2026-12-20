@@ -368,8 +368,8 @@ def write_surerank_meta(
     return False
 
 
-WP_HEALTH_ATTEMPTS = 7
-WP_HEALTH_BACKOFF_S = (5, 10, 20, 40, 80, 120)
+WP_HEALTH_ATTEMPTS = 4
+WP_HEALTH_BACKOFF_S = (5, 10, 20)
 
 
 def check_wp_api_health(
@@ -387,12 +387,6 @@ def check_wp_api_health(
     donc avec attente progressive, et on ne suspend la publication que si
     toutes les tentatives échouent. Les réponses 4xx ne sont pas réessayées :
     elles ne guérissent pas en attendant.
-
-    Fenêtre allongée (20/12/2026, run de 15:00) : les 4 tentatives de la
-    première version ont toutes échoué — l'hébergement est resté injoignable
-    depuis GitHub plus longtemps que la fenêtre (~75 s). 7 tentatives avec
-    attente progressive 5/10/20/40/80/120 s couvrent ~6 minutes, largement
-    dans le budget d'un run (les créneaux sont espacés de 2 h).
     """
     last = "erreur_reseau: aucune tentative"
     for attempt in range(1, attempts + 1):
@@ -710,19 +704,36 @@ def ensure_seo_structure_and_keyword(
     if kw and "<h2" not in content.lower():
         content = f"{content}\n<h2>Ce qu'il faut retenir sur {kw}</h2>\n<p>{meta_description}</p>"
 
-    if not ("<blockquote>" in content.lower() and "<em>" in content.lower()):
-        if recent_posts:
-            chosen = recent_posts[0]
-            block = (
-                f'<blockquote><em>À lire aussi : <a href="{chosen["link"]}">{chosen["title"]}</a></em></blockquote>'
-            )
-        else:
-            block = (
-                f'<blockquote><em>À lire aussi : <a href="{site_url}">Toutes les nouveautés automobiles sur AutoDetails</a></em></blockquote>'
-            )
-        content = f"{content}\n{block}".strip()
+    # Maillage interne au MILIEU de l'article, pas en fin.
+    existing = re.search(r"<blockquote>\s*<em>\s*À lire aussi.*?</blockquote>", content, flags=re.IGNORECASE | re.DOTALL)
+    if existing:
+        block = existing.group(0)
+        content = (content[: existing.start()] + content[existing.end():]).strip()
+    elif recent_posts:
+        chosen = recent_posts[0]
+        block = (
+            f'<blockquote><em>À lire aussi : <a href="{chosen["link"]}">{chosen["title"]}</a></em></blockquote>'
+        )
+    else:
+        block = (
+            f'<blockquote><em>À lire aussi : <a href="{site_url}">Toutes les nouveautés automobiles sur AutoDetails</a></em></blockquote>'
+        )
+    content = insert_block_middle(content, block)
 
     return content
+
+
+def insert_block_middle(content: str, block: str) -> str:
+    """Insère un bloc HTML au milieu du contenu, après le paragraphe
+    le plus proche de la moitié (jamais après le dernier paragraphe
+    s'il y en a au moins 3). Sans paragraphe identifiable, le bloc
+    est ajouté à la fin."""
+    positions = [m.end() for m in re.finditer(r"</p>", content, flags=re.IGNORECASE)]
+    if len(positions) < 3:
+        return f"{content}\n{block}".strip()
+    target = len(content) // 2
+    cut = min(positions[:-1], key=lambda pos: abs(pos - target))
+    return f"{content[:cut]}\n{block}\n{content[cut:]}".strip()
 
 
 def build_news_article_schema(
@@ -923,16 +934,19 @@ def enrich_article_html(
     faq: list[dict],
     guides: list[dict] | None = None,
 ) -> str:
-    """Ajoute liens internes + FAQ en fin d'article, une seule fois."""
+    """Ajoute les liens internes au milieu de l'article et la FAQ en
+    fin d'article, une seule fois (marqueur d'idempotence)."""
     content = (html_content or "").strip()
     if SEO_ENRICH_MARKER in content:
         return content
-    blocks = [
-        b for b in (build_internal_links_block(related, guides), build_faq_block(faq)) if b
-    ]
-    if not blocks:
+    links_block = build_internal_links_block(related, guides)
+    faq_block = build_faq_block(faq)
+    if not links_block and not faq_block:
         return content
-    return f"{content}\n{SEO_ENRICH_MARKER}\n" + "\n".join(blocks)
+    if links_block:
+        content = insert_block_middle(content, links_block)
+    tail = "\n".join(b for b in (SEO_ENRICH_MARKER, faq_block) if b)
+    return f"{content}\n{tail}"
 
 
 def generate_faq_for_article(title: str, article_text: str) -> list[dict]:
