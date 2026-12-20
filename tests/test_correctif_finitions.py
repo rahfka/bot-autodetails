@@ -190,8 +190,11 @@ def test_reecriture_trop_courte_une_seconde_tentative(monkeypatch):
     monkeypatch.setattr(bot, "call_llm_json",
                         lambda prompt: (calls.append(prompt), short if len(calls) == 1 else long)[1])
     article = bot.rewrite_article_seo("Titre source", "Résumé", "https://example.test", [], "nouveautes")
-    assert len(calls) == 2
+    # 2 appels de rédaction (courte puis longue) + 1 appel FAQ de secours
+    # (la réponse mockée ne contient pas de clé "faq").
+    assert len(calls) == 3
     assert "trop courte" in calls[1]
+    assert "questions fréquentes" in calls[2]
     assert bot.count_html_words(article["contenu_html"]) >= bot.MIN_ARTICLE_WORDS
 
 

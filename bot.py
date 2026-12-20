@@ -719,6 +719,141 @@ def build_news_article_schema(
     return f'<script type="application/ld+json">{json.dumps(schema_obj, ensure_ascii=False)}</script>'
 
 
+# ---------------------------------------------------------------------------
+# Enrichissement SEO : maillage interne renforcé + FAQ structurée
+# ---------------------------------------------------------------------------
+# État mesuré le 20/12/2026 : chaque article ne porte qu'un seul lien
+# interne (blockquote « À lire aussi » du LLM) et aucune FAQ. Le bloc
+# ci-dessous est construit par le code (déterministe) : 3 liens vers des
+# articles de la même rubrique d'abord, puis une FAQ de 3 questions
+# rédigée par le LLM à partir des seuls faits de l'article, avec son
+# balisage FAQPage. Le marqueur rend l'enrichissement idempotent et
+# permet le rattrapage borné des articles déjà publiés.
+SEO_ENRICH_MARKER = "<!-- autodetails-seo-v2 -->"
+
+
+def select_related_posts(
+    posts: list[dict],
+    category_id: int | None = None,
+    exclude_id: int | None = None,
+    exclude_link: str = "",
+    limit: int = 3,
+) -> list[dict]:
+    """Choisit les articles liés : même rubrique d'abord, ordre donné conservé."""
+    usable = [
+        p for p in posts
+        if p.get("title") and p.get("link")
+        and p.get("id") != exclude_id
+        and p.get("link") != exclude_link
+    ]
+    same_cat = [p for p in usable if category_id and category_id in (p.get("categories") or [])]
+    others = [p for p in usable if p not in same_cat]
+    return (same_cat + others)[:limit]
+
+
+def build_internal_links_block(related: list[dict]) -> str:
+    """Bloc « À lire aussi » déterministe (titres échappés, liens absolus)."""
+    if not related:
+        return ""
+    items = "\n".join(
+        f'<li><a href="{_html.escape(str(p["link"]), quote=True)}">'
+        f'{_html.escape(str(p["title"]))}</a></li>'
+        for p in related
+    )
+    return f"<h2>À lire aussi</h2>\n<ul>\n{items}\n</ul>"
+
+
+def sanitize_faq(raw: object) -> list[dict]:
+    """Ne garde que des Q/R propres : question en « ? », réponse 15-80 mots."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        q = re.sub(r"\s+", " ", str(item.get("q") or item.get("question") or "")).strip()
+        a = re.sub(r"\s+", " ", str(item.get("a") or item.get("reponse") or item.get("answer") or "")).strip()
+        if not q.endswith("?") or not a:
+            continue
+        words = len(a.split())
+        if words < 15 or words > 80:
+            continue
+        key = normalize_text(q)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"q": q, "a": a})
+        if len(out) >= 3:
+            break
+    return out
+
+
+def build_faq_block(faq: list[dict]) -> str:
+    """Section FAQ visible + balisage FAQPage JSON-LD."""
+    if not faq:
+        return ""
+    parts = ["<h2>Questions fréquentes</h2>"]
+    for item in faq:
+        parts.append(f"<h3>{_html.escape(item['q'])}</h3>")
+        parts.append(f"<p>{_html.escape(item['a'])}</p>")
+    schema_obj = {
+        "@context": "https://schema.org",
+        "@type": "FAQPage",
+        "mainEntity": [
+            {
+                "@type": "Question",
+                "name": item["q"],
+                "acceptedAnswer": {"@type": "Answer", "text": item["a"]},
+            }
+            for item in faq
+        ],
+    }
+    parts.append(
+        f'<script type="application/ld+json">{json.dumps(schema_obj, ensure_ascii=False)}</script>'
+    )
+    return "\n".join(parts)
+
+
+def enrich_article_html(html_content: str, related: list[dict], faq: list[dict]) -> str:
+    """Ajoute liens internes + FAQ en fin d'article, une seule fois."""
+    content = (html_content or "").strip()
+    if SEO_ENRICH_MARKER in content:
+        return content
+    blocks = [b for b in (build_internal_links_block(related), build_faq_block(faq)) if b]
+    if not blocks:
+        return content
+    return f"{content}\n{SEO_ENRICH_MARKER}\n" + "\n".join(blocks)
+
+
+def generate_faq_for_article(title: str, article_text: str) -> list[dict]:
+    """FAQ de 3 questions rédigée par le LLM depuis les faits de l'article."""
+    text = re.sub(r"\s+", " ", article_text or "").strip()[:3000]
+    if not text:
+        return []
+    prompt = f"""
+    Tu es rédacteur SEO pour AutoDetails (magazine automobile). À partir de
+    l'article suivant, rédige exactement 3 questions fréquentes qu'un
+    automobiliste se poserait, avec des réponses de 25 à 55 mots.
+
+    Titre : {title}
+    Article : {text}
+
+    Règles strictes :
+    - Appuie-toi UNIQUEMENT sur les faits présents dans l'article : aucun
+      prix, aucune autonomie, aucune date, aucun chiffre inventé. Si
+      l'article ne répond pas à une question, ne la pose pas.
+    - Questions naturelles terminées par « ? », réponses en phrases complètes.
+    - Réponds UNIQUEMENT par un objet JSON strict :
+      {{"faq": [{{"q": "Question ?", "a": "Réponse."}}]}}
+    """
+    try:
+        return sanitize_faq(extract_json_object(call_llm_json(prompt)).get("faq"))
+    except Exception as exc:
+        print(f"    [FAQ] Génération impossible : {exc}")
+        return []
+
+
 def extract_json_object(raw_content: str) -> dict:
     """Extrait un objet JSON de manière fiable même entouré de fences Markdown."""
     if not raw_content or not isinstance(raw_content, str):
@@ -1022,7 +1157,7 @@ def get_recent_posts_for_internal_linking() -> list[dict]:
     try:
         res = requests.get(
             f"{WP_URL}/wp-json/wp/v2/posts",
-            params={"per_page": 5, "status": "publish"},
+            params={"per_page": 20, "status": "publish"},
             auth=WP_AUTH,
             headers=HEADERS_WP,
             timeout=15,
@@ -1035,7 +1170,12 @@ def get_recent_posts_for_internal_linking() -> list[dict]:
                 ).get_text().strip()
                 link = p.get("link", "")
                 if clean_title and link:
-                    posts.append({"title": clean_title, "link": link})
+                    posts.append({
+                        "id": p.get("id"),
+                        "title": clean_title,
+                        "link": link,
+                        "categories": p.get("categories") or [],
+                    })
             return posts
     except Exception as e:
         print(f"    [Erreur Maillage Interne] {e}")
@@ -1223,6 +1363,8 @@ def rewrite_article_seo(
     - MOTS-CLÉS SEO : Fournis 4 à 5 expressions courtes et naturelles ("mots_cles_seo"), le premier étant le mot-clé principal (2 à 4 mots ciblés, par exemple le nom du modèle).
     - LONGUEUR : Rédige un article développé et substantiel d'environ 500 à 700 mots utiles (minimum {MIN_ARTICLE_WORDS} mots).
 
+    - FAQ : Ajoute une clé "faq" : exactement 3 questions fréquentes qu'un automobiliste se poserait sur ce sujet, terminées par « ? », avec des réponses de 25 à 55 mots appuyées UNIQUEMENT sur les faits du texte source (aucun chiffre inventé ; si le texte ne répond pas, ne pose pas la question).
+
     {linking_instructions}
 
     - Réponds UNIQUEMENT sous forme d'un objet JSON strict valide contenant exactement ces clés :
@@ -1231,6 +1373,7 @@ def rewrite_article_seo(
       "meta_description": "Méta-description naturelle de 135 à 155 caractères",
       "mots_cles_seo": ["Mot-clé principal", "Marque ou modèle", "Rubrique", "Sujet précis"],
       "contenu_html": "Corps complet de l'article en HTML propre",
+      "faq": [{{"q": "Question ?", "a": "Réponse."}}],
       "mot_cle_photo": "2 mots-clés simples en anglais pour Unsplash",
       "nom_categorie": "{category_name}"
     """
@@ -1289,6 +1432,17 @@ def rewrite_article_seo(
         site_url,
         recent_posts,
     )
+    # Enrichissement déterministe : 3 liens internes (même rubrique
+    # d'abord quand l'ID WordPress est connu des articles récents) et
+    # FAQ structurée, ajoutés par le code plutôt que laissés au LLM.
+    faq = sanitize_faq(article.get("faq"))
+    if not faq:
+        faq = generate_faq_for_article(
+            seo_title,
+            BeautifulSoup(body_html, "html.parser").get_text(" ", strip=True),
+        )
+    related = select_related_posts(recent_posts, limit=3)
+    body_html = enrich_article_html(body_html, related, faq)
     word_count = count_html_words(body_html)
     if word_count < MIN_ARTICLE_WORDS:
         raise ValueError(f"Article généré trop court ({word_count} mots < {MIN_ARTICLE_WORDS}).")
@@ -1808,6 +1962,105 @@ def backfill_missing_featured_images(category_ids: dict, limit: int = 3) -> int:
         print(f"    [Images] Rattrapage terminé : {fixed} article(s) illustré(s).")
     return fixed
 
+
+def backfill_seo_enrichment(limit: int = 3) -> int:
+    """Rattrapage borné : liens internes + FAQ sur les articles déjà publiés.
+
+    Sélection convergente : seuls les articles sans le marqueur
+    SEO_ENRICH_MARKER sont candidats, du plus récent au plus ancien ;
+    chaque écriture est relue pour confirmer le marqueur, donc la liste
+    des candidats rétrécit à chaque run sans répéter les articles faits.
+    """
+    try:
+        res = requests.get(
+            f"{WP_URL}/wp-json/wp/v2/posts",
+            params={
+                "per_page": 30,
+                "status": "publish",
+                "_fields": "id,slug,title,link,categories,content",
+            },
+            auth=WP_AUTH,
+            headers=HEADERS_WP,
+            timeout=20,
+        )
+        if res.status_code != 200:
+            print(f"    [SEO] Rattrapage impossible (lecture {res.status_code}).")
+            return 0
+        posts = res.json()
+    except Exception as e:
+        print(f"    [SEO] Rattrapage impossible : {e}")
+        return 0
+
+    pool = []
+    for p in posts:
+        title = BeautifulSoup(
+            str((p.get("title") or {}).get("rendered") or ""), "html.parser"
+        ).get_text().strip()
+        pool.append({
+            "id": p.get("id"),
+            "title": title,
+            "link": p.get("link", ""),
+            "categories": p.get("categories") or [],
+        })
+
+    fixed = 0
+    for post in posts:
+        if fixed >= limit:
+            break
+        content = str((post.get("content") or {}).get("rendered") or "")
+        if SEO_ENRICH_MARKER in content or not content:
+            continue
+        post_id = post.get("id")
+        if not post_id:
+            continue
+        title = BeautifulSoup(
+            str((post.get("title") or {}).get("rendered") or ""), "html.parser"
+        ).get_text().strip()
+        cats = post.get("categories") or []
+        related = select_related_posts(
+            pool, category_id=cats[0] if cats else None, exclude_id=post_id, limit=3
+        )
+        plain = BeautifulSoup(content, "html.parser").get_text(" ", strip=True)
+        faq = generate_faq_for_article(title, plain)
+        if not related and not faq:
+            print(f"    [SEO] Article {post_id} : rien à ajouter (ni liens ni FAQ).")
+            continue
+        new_content = enrich_article_html(content, related, faq)
+        if new_content == content:
+            continue
+        try:
+            upd = requests.post(
+                f"{WP_URL}/wp-json/wp/v2/posts/{post_id}",
+                json={"content": new_content},
+                auth=WP_AUTH,
+                headers=HEADERS_WP,
+                timeout=20,
+            )
+            if upd.status_code != 200:
+                print(f"    [SEO] Écriture refusée pour l'article {post_id} ({upd.status_code}).")
+                continue
+            check = requests.get(
+                f"{WP_URL}/wp-json/wp/v2/posts/{post_id}",
+                params={"_fields": "content"},
+                auth=WP_AUTH,
+                headers=HEADERS_WP,
+                timeout=15,
+            )
+            confirmed = (
+                check.status_code == 200
+                and SEO_ENRICH_MARKER in str((check.json().get("content") or {}).get("rendered") or "")
+            )
+            if confirmed:
+                fixed += 1
+                print(f"    [SEO] Article {post_id} enrichi ({len(related)} liens, {len(faq)} FAQ).")
+            else:
+                print(f"    [SEO] Article {post_id} : écriture non confirmée à la relecture.")
+        except Exception as e:
+            print(f"    [SEO] Enrichissement impossible pour l'article {post_id} : {e}")
+    if fixed:
+        print(f"    [SEO] Rattrapage terminé : {fixed} article(s) enrichi(s).")
+    return fixed
+
 _TITLE_STOPWORDS = {
     "dans", "avec", "pour", "chez", "sous", "entre", "apres", "avant",
     "plus", "tres", "aussi", "alors", "ainsi", "depuis", "contre", "vers",
@@ -2035,10 +2288,13 @@ def publish_candidate(
                 article["mots_cles_seo"],
                 image_url=media_url,
             )
+            # count=1 : seul le schéma NewsArticle provisoire est remplacé ;
+            # le balisage FAQPage ajouté par l'enrichissement SEO doit rester.
             final_content = re.sub(
                 r'<script type="application/ld\+json">.*?</script>',
                 updated_html,
                 content_with_source,
+                count=1,
                 flags=re.DOTALL,
             )
             if post_id and final_content != content_with_source:
@@ -2174,6 +2430,10 @@ def run() -> None:
     # reçoivent une (borné, sans effet sur les quotas ni l'anti-doublon).
     images_backfilled = backfill_missing_featured_images(category_ids)
 
+    # Rattrapage SEO borné : maillage interne renforcé + FAQ sur les
+    # articles déjà publiés (3 maximum par run, sélection convergente).
+    seo_backfilled = backfill_seo_enrichment()
+
     existing_titles = get_already_published_titles()
     recent_posts = get_recent_posts_for_internal_linking()
     published_items: list[str] = []
@@ -2241,6 +2501,7 @@ def run() -> None:
         "articles": published_items,
         "quotas": quotas_snapshot(done_by_slug),
         "images_backfilled": images_backfilled,
+        "seo_backfilled": seo_backfilled,
         "executed_commands": command_names,
     }
     if missing_categories:
