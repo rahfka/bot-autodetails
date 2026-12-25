@@ -98,7 +98,7 @@ def fetch_coupons(token: str, website_id: str, session=requests) -> list[dict]:
     resp = session.get(
         ADMITAD_COUPONS_URL.format(website_id=website_id),
         headers={"Authorization": f"Bearer {token}"},
-        params={"limit": 100},
+        params={"limit": 100, "region": "FR", "language": "fr"},
         timeout=(10, 30),
     )
     _raise_with_body(resp, "Admitad coupons")
@@ -119,32 +119,52 @@ def _parse_date(value) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def valid_offers(coupons: list[dict], now: datetime) -> list[dict]:
-    """Ne garde que les coupons actifs à `now`, avec lien tracké."""
-    offers = []
+def _norm(value) -> str:
+    return " ".join(str(value or "").strip().casefold().split())
+
+
+def filter_offers(coupons: list[dict], now: datetime) -> tuple[list[dict], dict[str, int]]:
+    """France/français uniquement, dédupliqué, rejets comptés par raison.
+
+    Champs doc officielle Admitad : regions (liste de codes) et language.
+    Fail-closed : région/langue absentes ou non FR/fr = rejet journalisé.
+    """
+    offers, rejected, seen = [], {}, set()
+    def reject(reason):
+        rejected[reason] = rejected.get(reason, 0) + 1
     for c in coupons:
-        start = _parse_date(c.get("date_start"))
-        end = _parse_date(c.get("date_end"))
+        regions = c.get("regions") or c.get("region") or []
+        if isinstance(regions, str):
+            regions = [regions]
+        regions = {str(r).strip().upper() for r in regions}
+        if "FR" not in regions:
+            reject("region_non_fr_ou_absente"); continue
+        language = _norm(c.get("language")).replace("_", "-")
+        if language not in {"fr", "fr-fr"}:
+            reject("langue_non_fr_ou_absente"); continue
+        start = _parse_date(c.get("date_start")); end = _parse_date(c.get("date_end"))
         if start and now < start:
-            continue
+            reject("pas_encore_valide"); continue
         if end and now > end:
-            continue
+            reject("expire"); continue
         link = (c.get("goto_link") or "").strip()
         name = (c.get("name") or c.get("description") or "").strip()
         if not link.startswith("https://") or not name:
-            continue
-        offers.append(
-            {
-                "name": name,
-                "description": (c.get("description") or "").strip(),
-                "discount": (c.get("discount") or "").strip(),
-                "promocode": (c.get("promocode") or "").strip(),
-                "link": link,
-                "date_end": end.date().isoformat() if end else "",
-                "source": "admitad",
-            }
-        )
-    return offers[:MAX_OFFERS]
+            reject("lien_ou_nom_absent"); continue
+        discount = (c.get("discount") or "").strip()
+        promocode = (c.get("promocode") or "").strip()
+        key = (_norm(name), _norm(discount), _norm(promocode))
+        if key in seen:
+            reject("doublon_titre_remise_code"); continue
+        seen.add(key)
+        offers.append({"name": name, "description": (c.get("description") or "").strip(),
+            "discount": discount, "promocode": promocode, "link": link,
+            "date_end": end.date().isoformat() if end else "", "source": "admitad"})
+    return offers[:MAX_OFFERS], rejected
+
+
+def valid_offers(coupons: list[dict], now: datetime) -> list[dict]:
+    return filter_offers(coupons, now)[0]
 
 
 def render_block(offers: list[dict], ebay_link: str, today_label: str) -> str:
@@ -238,7 +258,8 @@ def main() -> int:
     try:
         token = admitad_token(client_id, client_secret)
         coupons = fetch_coupons(token, _env("ADMITAD_WEBSITE_ID", DEFAULT_WEBSITE_ID))
-        offers = valid_offers(coupons, datetime.now(timezone.utc))
+        offers, rejected = filter_offers(coupons, datetime.now(timezone.utc))
+        journal["rejected"] = rejected
         journal["sources"].append(f"admitad:{len(coupons)} coupons")
         if not offers:
             journal["error"] = "0 offre valide : bloc existant inchangé"
