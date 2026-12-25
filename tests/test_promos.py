@@ -100,14 +100,14 @@ def test_token_uses_coupons_for_website_scope():
 
 
 def test_default_website_id_from_user_screenshot():
-    assert promos.DEFAULT_WEBSITE_ID == "3042934"
+    assert promos.DEFAULT_WEBSITE_ID == "3040364"
 
 
 def test_http_error_body_logged_without_secret():
     body = '{"error":"forbidden","access_token":"LEAKME","detail":"scope manquant"}'
     sess = FakeSession(FakeResp(403, text=body, reason="Forbidden"))
     try:
-        promos.fetch_coupons("tok", "3042934", session=sess)
+        promos.fetch_coupons("tok", "3040364", session=sess)
         raise AssertionError("aurait dû lever")
     except RuntimeError as exc:
         msg = str(exc)
