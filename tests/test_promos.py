@@ -362,3 +362,21 @@ def test_feed_selection_liens_recherche_et_journal():
     assert any("RIDEX+54B0004" in u for u in ulps)
     assert all("f_id=26907" in o["link"] for o in offers)
     assert all("_link_rewritten" not in o for o in offers)
+
+def test_selection_never_displays_feed_price_pvc():
+    rows = "\n".join([
+        "name,category_name,price,currencyid,url,picture,available,vendor",
+        "Plaquette frein FEBEST 0475-V45R,freinage,8.06,EUR,https://track.example/x,https://img.example/x.jpg,1,FEBEST",
+    ])
+    offers, rejected, n, diag = promos.feed_offers_from_lines(iter(rows.splitlines()))
+    assert offers and offers[0]["kind"] == "selection"
+    assert offers[0]["price_label"] == "" and offers[0]["price_verified"] is False
+    assert diag["selection_price_displayed"] is False
+    block = promos.render_block(offers, "", "25/12/2026")
+    assert "8,06" not in block and "promo-prix" not in block
+    assert "prix de vente réel est affiché chez le marchand" in block
+
+def test_render_selection_ignores_stale_price_label():
+    offer = {"name":"X","description":"freinage","discount":"","promocode":"","link":"https://example.com","date_end":"","kind":"selection","price_label":"8,06 €","old_price_label":"","image":""}
+    block = promos.render_block([offer], "", "25/12/2026")
+    assert "8,06" not in block
