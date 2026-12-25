@@ -19,7 +19,7 @@ Variables d'environnement :
 - ADMITAD_CLIENT_ID / ADMITAD_CLIENT_SECRET : identifiants API éditeur
   Admitad (à créer dans le compte Admitad, section API). Sans eux, le
   bot s'arrête proprement avec un message explicite (code 2).
-- ADMITAD_WEBSITE_ID : id de l'espace autodetails.fr (défaut 3042934, vu sur la capture Admitad de l’utilisateur).
+- ADMITAD_WEBSITE_ID : id de l'espace autodetails.fr (défaut 3040364, espace approuvé Autodoc).
 - EBAY_TRACKED_LINK : lien tracké eBay Partner Network pièces auto.
   Optionnel ; sans lui, aucune carte eBay n'est affichée (un lien non
   tracké rapporte 0 commission, on ne l'affiche pas).
@@ -48,7 +48,7 @@ MAX_OFFERS = 6
 # Doc officielle Mitgo/Admitad : l’endpoint coupons/website/{w_id}/ exige
 # le scope coupons_for_website (coupons seul renvoie 403).
 ADMITAD_SCOPE = "coupons_for_website"
-DEFAULT_WEBSITE_ID = "3042934"
+DEFAULT_WEBSITE_ID = "3040364"
 
 
 def _env(name: str, default: str = "") -> str:
