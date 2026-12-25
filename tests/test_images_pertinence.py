@@ -22,9 +22,9 @@ def test_suv_accepte():
 
 def test_motcle_marque_sans_salon():
     post = {"title": {"rendered": "Découvrez les concept-cars nouveaux du Salon Bruxelles"}, "categories": [3]}
-    assert bot._backfill_keyword_for_post(post, {3: "design"}) == "concept car"
+    assert bot._backfill_keyword_for_post(post, {3: "design-2027"}) == "futuristic car interior"
     post2 = {"title": {"rendered": "Le nouveau SUV électrique Volkswagen cartonne en Chine"}, "categories": [2]}
-    assert bot._backfill_keyword_for_post(post2, {2: "nouveautes"}) == "Volkswagen car"
+    assert bot._backfill_keyword_for_post(post2, {2: "actualite"}) == "Volkswagen car"
 
 
 def test_image_1919_rejetee():

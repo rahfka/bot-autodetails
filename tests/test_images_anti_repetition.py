@@ -46,7 +46,7 @@ def _mock_unsplash(monkeypatch, results_by_query):
 def test_skip_used_photo_and_register_identity(monkeypatch):
     bot._USED_IMAGE_TITLES_CACHE = set(bot._unsplash_identity_keys(_photo("aaa111")))
     _mock_unsplash(monkeypatch, {"electric car": [_photo("aaa111"), _photo("bbb222")]})
-    fetched = bot._fetch_unsplash_photo("electric car", "key", "nouveautes")
+    fetched = bot._fetch_unsplash_photo("electric car", "key", "actualite")
     assert fetched is not None
     _data, _ct, filename, caption = fetched
     assert filename == "unsplash-bbb222.jpg"
@@ -59,11 +59,11 @@ def test_category_fallback_distinct(monkeypatch):
     bot._USED_IMAGE_TITLES_CACHE = set(bot._unsplash_identity_keys(_photo("aaa111")))
     calls = _mock_unsplash(monkeypatch, {
         "electric car": [_photo("aaa111")],
-        "concept car design": [_photo("ccc333")],
+        "futuristic car interior": [_photo("ccc333")],
     })
-    fetched = bot._fetch_unsplash_photo("electric car", "key", "design")
+    fetched = bot._fetch_unsplash_photo("electric car", "key", "design-2027")
     assert fetched is not None and fetched[2] == "unsplash-ccc333.jpg"
-    assert calls[1] == "concept car design"
+    assert calls[1] == "futuristic car interior"
 
 
 def test_media_identity_from_slug_caption_source():
@@ -81,8 +81,8 @@ def test_media_identity_from_slug_caption_source():
 def test_all_used_returns_none(monkeypatch):
     bot._USED_IMAGE_TITLES_CACHE = set(bot._unsplash_identity_keys(_photo("aaa111")))
     _mock_unsplash(monkeypatch, {q: [_photo("aaa111")] for q in
-                                 ["electric car", *bot._CATEGORY_IMAGE_FALLBACKS["technologie"]]})
-    assert bot._fetch_unsplash_photo("electric car", "key", "technologie") is None
+                                 ["electric car", *bot._CATEGORY_IMAGE_FALLBACKS["actualite"]]})
+    assert bot._fetch_unsplash_photo("electric car", "key", "actualite") is None
 
 
 def test_old_generic_slug_is_duplicate_key():

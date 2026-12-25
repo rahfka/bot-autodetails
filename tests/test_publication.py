@@ -45,7 +45,7 @@ def test_publish_candidate_attribue_la_source(monkeypatch):
             "titre_seo": "Dacia Sandero : une version hybride annoncée",
             "slug_url": "dacia-sandero-hybride",
             "nom_categorie": "Nouveautés",
-            "slug_categorie": "nouveautes",
+            "slug_categorie": "actualite",
             "mots_cles_seo": ["Dacia Sandero"],
             "focus_keyword": "dacia sandero",
             "mot_cle_photo": "dacia car",
@@ -76,10 +76,10 @@ def test_publish_candidate_attribue_la_source(monkeypatch):
         "summary": "s",
         "link": "https://fr.motor1.com/news/456/",
         "score": 6,
-        "category_slug": "nouveautes",
+        "category_slug": "actualite",
         "source_name": "Motor1",
     }
-    title, cat, indexed, status = bot.publish_candidate(item, [], [], {"nouveautes": 3})
+    title, cat, indexed, status = bot.publish_candidate(item, [], [], {"actualite": 1})
     assert title == "Dacia Sandero : une version hybride annoncée"
     assert cat == "Nouveautés"
     content = posted["json"]["content"]

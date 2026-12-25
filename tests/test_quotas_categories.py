@@ -58,65 +58,56 @@ def test_paris_day_bounds_hiver_et_ete():
 
 
 def test_daily_quota_remaining_debut_de_journee():
-    # Rien publié : Nouveautés 3, Design 1, Technologie 1 (5 max/jour).
-    assert bot.daily_quota_remaining({}) == {
-        "nouveautes": 3,
-        "design": 1,
-        "technologie": 1,
-    }
+    assert bot.daily_quota_remaining({}) == {"actualite": 1, "design-2027": 1}
 
 
 def test_daily_quota_remaining_partiel():
-    assert bot.daily_quota_remaining({"nouveautes": 2, "design": 1}) == {
-        "nouveautes": 1,
-        "design": 0,
-        "technologie": 1,
-    }
+    assert bot.daily_quota_remaining({"actualite": 1, "design-2027": 0}) == {
+        "actualite": 0, "design-2027": 1}
 
 
 def test_daily_quota_remaining_jamais_negatif():
-    remaining = bot.daily_quota_remaining({"nouveautes": 9, "design": 3, "technologie": 2})
-    assert remaining == {"nouveautes": 0, "design": 0, "technologie": 0}
-    assert sum(bot.daily_quota_remaining({}).values()) == 5
+    remaining = bot.daily_quota_remaining({"actualite": 9, "design-2027": 3})
+    assert remaining == {"actualite": 0, "design-2027": 0}
+    assert sum(bot.daily_quota_remaining({}).values()) == 2
 
 
 def test_quotas_snapshot():
-    snap = bot.quotas_snapshot({"nouveautes": 2})
-    assert snap["nouveautes"] == {"done": 2, "target": 3}
-    assert snap["design"] == {"done": 0, "target": 1}
-    assert snap["technologie"] == {"done": 0, "target": 1}
+    snap = bot.quotas_snapshot({"actualite": 1})
+    assert snap["actualite"] == {"done": 1, "target": 1}
+    assert snap["design-2027"] == {"done": 0, "target": 1}
 
 
 # ------------------------------------------------------- mapping catégories
 
-def test_detect_category_slug_technologie():
+def test_detect_category_slug_actualite_rappel_salon():
     assert bot.detect_category_slug(
-        "Nouvelle batterie 800V : la recharge rapide progresse",
-        "La batterie promet 400 km d'autonomie et une recharge en 15 minutes.",
-    ) == "technologie"
+        "Rappel véhicule : un défaut de pièce signalé",
+        "Le constructeur rappelle plusieurs modèles, démarche au salon après-vente.",
+    ) == "actualite"
 
 
 def test_detect_category_slug_design():
     assert bot.detect_category_slug(
         "Un concept car au design radical dévoilé",
         "La carrosserie sculptée et l'habitacle épuré marquent le style du concept.",
-    ) == "design"
+    ) == "design-2027"
 
 
 def test_detect_category_slug_nouveaute_par_defaut():
     assert bot.detect_category_slug(
         "Renault présente la nouvelle Clio",
         "La citadine arrive en concession au printemps.",
-    ) == "nouveautes"
+    ) == "actualite"
 
 
 def test_get_or_create_category_par_slug(monkeypatch):
     def fake_get(url, **kwargs):
-        assert kwargs.get("params", {}).get("slug") == "design"
-        return _FakeResponse(200, json_data=[{"id": 7, "slug": "design", "name": "Design"}])
+        assert kwargs.get("params", {}).get("slug") == "design-2027"
+        return _FakeResponse(200, json_data=[{"id": 7, "slug": "design-2027", "name": "Design"}])
 
     monkeypatch.setattr(bot.requests, "get", fake_get)
-    assert bot.get_or_create_category("design") == 7
+    assert bot.get_or_create_category("design-2027") == 7
 
 
 def test_get_or_create_category_slug_inconnu():
@@ -126,7 +117,7 @@ def test_get_or_create_category_slug_inconnu():
 def test_get_or_create_category_creation_refusee(monkeypatch):
     monkeypatch.setattr(bot.requests, "get", lambda *a, **k: _FakeResponse(200, json_data=[]))
     monkeypatch.setattr(bot.requests, "post", lambda *a, **k: _FakeResponse(403))
-    assert bot.get_or_create_category("technologie") is None
+    assert bot.get_or_create_category("actualite") is None
 
 
 # ----------------------------------------------------------------- SureRank
