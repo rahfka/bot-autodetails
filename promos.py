@@ -19,7 +19,7 @@ Variables d'environnement :
 - ADMITAD_CLIENT_ID / ADMITAD_CLIENT_SECRET : identifiants API éditeur
   Admitad (à créer dans le compte Admitad, section API). Sans eux, le
   bot s'arrête proprement avec un message explicite (code 2).
-- ADMITAD_WEBSITE_ID : id de l'espace autodetails.fr (3040364).
+- ADMITAD_WEBSITE_ID : id de l'espace autodetails.fr (défaut 3042934, vu sur la capture Admitad de l’utilisateur).
 - EBAY_TRACKED_LINK : lien tracké eBay Partner Network pièces auto.
   Optionnel ; sans lui, aucune carte eBay n'est affichée (un lien non
   tracké rapporte 0 commission, on ne l'affiche pas).
@@ -34,6 +34,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 
@@ -44,25 +45,49 @@ ADMITAD_COUPONS_URL = "https://api.admitad.com/coupons/website/{website_id}/"
 MARKER_START = "<!-- autodetails-promos:start -->"
 MARKER_END = "<!-- autodetails-promos:end -->"
 MAX_OFFERS = 6
+# Doc officielle Mitgo/Admitad : l’endpoint coupons/website/{w_id}/ exige
+# le scope coupons_for_website (coupons seul renvoie 403).
+ADMITAD_SCOPE = "coupons_for_website"
+DEFAULT_WEBSITE_ID = "3042934"
 
 
 def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
+def _scrub(text: str) -> str:
+    """Retire toute valeur ressemblant à un secret d’un corps d’erreur."""
+    text = re.sub(
+        r'(?i)("?(?:access_token|client_secret|client_id|password|authorization)"?\s*[:=]\s*"?)[^"\s,}]+',
+        r"\1[masqué]",
+        text,
+    )
+    return text[:500]
+
+
+def _raise_with_body(resp, context: str) -> None:
+    """raise_for_status enrichi du corps de réponse (tronqué, sans secret)."""
+    if resp.status_code < 400:
+        return
+    body = _scrub((getattr(resp, "text", "") or "").strip())
+    raise RuntimeError(
+        f"{context}: HTTP {resp.status_code} {getattr(resp, 'reason', '')} — {body}".strip()
+    )
+
+
 def admitad_token(client_id: str, client_secret: str, session=requests) -> str:
-    """OAuth2 client_credentials, scope coupons."""
+    """OAuth2 client_credentials, scope coupons_for_website (doc officielle)."""
     resp = session.post(
         ADMITAD_TOKEN_URL,
         data={
             "grant_type": "client_credentials",
             "client_id": client_id,
             "client_secret": client_secret,
-            "scope": "coupons",
+            "scope": ADMITAD_SCOPE,
         },
         timeout=(10, 30),
     )
-    resp.raise_for_status()
+    _raise_with_body(resp, "Admitad token")
     token = resp.json().get("access_token", "")
     if not token:
         raise RuntimeError("Admitad: access_token absent de la réponse")
@@ -76,7 +101,7 @@ def fetch_coupons(token: str, website_id: str, session=requests) -> list[dict]:
         params={"limit": 100},
         timeout=(10, 30),
     )
-    resp.raise_for_status()
+    _raise_with_body(resp, "Admitad coupons")
     data = resp.json()
     results = data.get("results")
     if not isinstance(results, list):
@@ -184,7 +209,7 @@ def publish_homepage(block: str, session=requests) -> None:
         auth=auth,
         timeout=(10, 30),
     )
-    resp.raise_for_status()
+    _raise_with_body(resp, "WordPress lecture accueil")
     current = resp.json()["content"]["raw"]
     updated = splice_block(current, block)
     if updated == current:
@@ -195,7 +220,7 @@ def publish_homepage(block: str, session=requests) -> None:
         auth=auth,
         timeout=(10, 30),
     )
-    resp.raise_for_status()
+    _raise_with_body(resp, "WordPress publication accueil")
 
 
 def main() -> int:
@@ -212,7 +237,7 @@ def main() -> int:
         return 2
     try:
         token = admitad_token(client_id, client_secret)
-        coupons = fetch_coupons(token, _env("ADMITAD_WEBSITE_ID", "3040364"))
+        coupons = fetch_coupons(token, _env("ADMITAD_WEBSITE_ID", DEFAULT_WEBSITE_ID))
         offers = valid_offers(coupons, datetime.now(timezone.utc))
         journal["sources"].append(f"admitad:{len(coupons)} coupons")
         if not offers:

@@ -66,3 +66,50 @@ def test_main_without_credentials_fails_closed(monkeypatch, capsys):
     monkeypatch.delenv("ADMITAD_CLIENT_SECRET", raising=False)
     assert promos.main() == 2
     assert "ADMITAD_CLIENT_ID" in capsys.readouterr().out
+
+
+class FakeResp:
+    def __init__(self, status_code=200, payload=None, text="", reason=""):
+        self.status_code = status_code
+        self._payload = payload or {}
+        self.text = text
+        self.reason = reason
+
+    def json(self):
+        return self._payload
+
+
+class FakeSession:
+    def __init__(self, resp):
+        self.resp = resp
+        self.calls = []
+
+    def post(self, url, data=None, **kw):
+        self.calls.append(("post", url, data))
+        return self.resp
+
+    def get(self, url, **kw):
+        self.calls.append(("get", url, kw))
+        return self.resp
+
+
+def test_token_uses_coupons_for_website_scope():
+    sess = FakeSession(FakeResp(200, {"access_token": "tok"}))
+    assert promos.admitad_token("id", "secret", session=sess) == "tok"
+    assert sess.calls[0][2]["scope"] == "coupons_for_website"
+
+
+def test_default_website_id_from_user_screenshot():
+    assert promos.DEFAULT_WEBSITE_ID == "3042934"
+
+
+def test_http_error_body_logged_without_secret():
+    body = '{"error":"forbidden","access_token":"LEAKME","detail":"scope manquant"}'
+    sess = FakeSession(FakeResp(403, text=body, reason="Forbidden"))
+    try:
+        promos.fetch_coupons("tok", "3042934", session=sess)
+        raise AssertionError("aurait dû lever")
+    except RuntimeError as exc:
+        msg = str(exc)
+    assert "403" in msg and "scope manquant" in msg
+    assert "LEAKME" not in msg
