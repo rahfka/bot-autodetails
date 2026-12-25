@@ -422,6 +422,20 @@ def fetch_feed_offers(feed_url, session=requests, today=None):
     return offers,rejected,rows,{**diag,**d}
 
 
+PROMOS_CSS = """<style>
+.promos-du-jour{box-sizing:border-box;max-width:1200px;margin:24px auto;padding:0 16px}
+.promos-du-jour *{box-sizing:border-box}
+.promos-grille{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.promo-carte{display:flex;flex-direction:column;gap:8px;min-width:0;padding:16px;border:1px solid #e5e7eb;border-radius:12px;background:#fff;overflow-wrap:anywhere}
+.promo-carte h3{margin:0;font-size:1rem;line-height:1.35}
+.promo-carte p{margin:0}
+.promo-carte img{display:block;width:100%;height:180px;object-fit:contain}
+.promo-carte a{margin-top:auto;font-weight:700}
+@media (max-width:1024px){.promos-grille{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:640px){.promos-grille{grid-template-columns:minmax(0,1fr)}.promo-carte img{height:160px}}
+</style>"""
+
+
 def render_block(offers: list[dict], ebay_link: str, today_label: str) -> str:
     cards = []
     for o in offers:
@@ -464,8 +478,10 @@ def render_block(offers: list[dict], ebay_link: str, today_label: str) -> str:
         f"<h2>{title} — {html.escape(today_label)}</h2>"
         f"<p>{intro}Liens d'affiliation : si vous achetez via ces liens, "
         "AutoDetails peut recevoir une commission, sans surcoût pour vous.</p>"
+        + PROMOS_CSS
+        + '<div class="promos-grille">'
         + "".join(cards)
-        + "</section>\n"
+        + "</div></section>\n"
         f"{MARKER_END}"
     )
 
@@ -484,17 +500,42 @@ def splice_block(page_html: str, block: str) -> str:
     return page_html[:cut] + block + "\n" + page_html[cut:]
 
 
+WP_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/131.0.0.0 Safari/537.36"),
+    "Accept": "application/json",
+    "Accept-Language": "fr-FR,fr;q=0.9",
+}
+
+
+def _wp_raise(resp, label: str) -> None:
+    if resp.status_code < 400:
+        return
+    headers = getattr(resp, "headers", {}) or {}
+    diag = "; ".join(
+        f"{k}={headers[k]}" for k in
+        ("content-type", "server", "cf-ray", "x-cache")
+        if headers.get(k))
+    try:
+        _raise_with_body(resp, label)
+    except RuntimeError as exc:
+        raise RuntimeError(f"{exc} [{diag or 'aucun en-tête diagnostic'}]") from exc
+
+
 def publish_homepage(block: str, session=requests) -> None:
     wp_url = _env("WP_URL").rstrip("/")
     auth = (_env("WP_USER"), _env("WP_APP_PASSWORD") or _env("WP_APP_PASS"))
     page_id = _env("PROMOS_HOME_PAGE_ID", "150")
+    headers = {**WP_HEADERS, "Referer": f"{wp_url}/"}
     resp = session.get(
         f"{wp_url}/wp-json/wp/v2/pages/{page_id}",
         params={"context": "edit"},
         auth=auth,
+        headers=headers,
         timeout=(10, 30),
     )
-    _raise_with_body(resp, "WordPress lecture accueil")
+    _wp_raise(resp, "WordPress lecture accueil")
     current = resp.json()["content"]["raw"]
     updated = splice_block(current, block)
     if updated == current:
@@ -503,9 +544,10 @@ def publish_homepage(block: str, session=requests) -> None:
         f"{wp_url}/wp-json/wp/v2/pages/{page_id}",
         json={"content": updated},
         auth=auth,
+        headers={**headers, "Content-Type": "application/json"},
         timeout=(10, 30),
     )
-    _raise_with_body(resp, "WordPress publication accueil")
+    _wp_raise(resp, "WordPress publication accueil")
 
 
 def main() -> int:
