@@ -216,3 +216,45 @@ def test_fetch_feed_xml_google_discounted():
     xml=b"""<?xml version="1.0"?><rss xmlns:g="http://base.google.com/ns/1.0"><channel><item><title>Filtre huile auto</title><link>https://example.com/p</link><g:price>20 EUR</g:price><g:sale_price>10 EUR</g:sale_price><g:image_link>https://example.com/i.jpg</g:image_link></item></channel></rss>"""
     offers,rejected,rows,diag=promos.fetch_feed_offers("https://x",session=_Sess(_Resp(xml,"application/xml")))
     assert len(offers)==1 and offers[0]["discount"]=="-50%" and diag["format"]=="xml" and rows==1
+
+def test_feed_selection_fallback_sans_oldprice():
+    from datetime import date
+    lines=[
+      "available;category_name;currencyId;name;picture;price;url;vendor",
+      "true;Freinage;EUR;Plaquettes frein A;;39,99;https://ad.test/1;Bosch",
+      "true;Freinage;EUR;Plaquettes frein B;;24,99;https://ad.test/2;Bosch",
+      "true;Batteries;EUR;Batterie auto 70Ah;;89,00;https://ad.test/3;Varta",
+      "true;Filtres;EUR;Filtre huile;;8,50;https://ad.test/4;Mann",
+      "true;Essuie-glaces;EUR;Essuie-glaces 600mm;;14,99;https://ad.test/5;Bosch",
+      "true;Mode;EUR;Robe;;19,99;https://ad.test/6;",
+      "true;Filtres;USD;Filtre air;;9,00;https://ad.test/7;",
+      "false;Filtres;EUR;Filtre carburant;;7,00;https://ad.test/8;",
+      "true;Batteries;EUR;Batterie premium;;250,00;https://ad.test/9;",
+    ]
+    offers,rejected,rows,diag=promos.feed_offers_from_lines(iter(lines),today=date(2026,12,25))
+    assert diag["mode"]=="selection" and 0 < len(offers) <= 6
+    assert all(o["kind"]=="selection" and o["discount"]=="" and o["old_price_label"]=="" for o in offers)
+    names=[o["name"] for o in offers]
+    assert "Plaquettes frein B" in names  # prix bas dans sa catégorie
+    assert "Robe" not in names and "Filtre air" not in names
+    assert "Filtre carburant" not in names and "Batterie premium" not in names
+    block=promos.render_block(offers,"","25/12/2026")
+    assert "Sélection pièces du jour" in block
+    assert "Promos pièces" not in block and "remise annoncée" in block
+    assert "Voir le produit" in block
+
+def test_feed_selection_rotation_deterministe():
+    from datetime import date
+    lines=["name;price;currencyId;url;category_name"]
+    cats=["Freinage plaquettes","Batterie auto","Filtre huile","Essuie-glaces","Phare avant","Bougie moteur","Amortisseur suspension","GPS auto"]
+    for i,c in enumerate(cats):
+        lines.append(f"{c};{10+i};EUR;https://ad.test/{i};{c}")
+    a,_,_,_=promos.feed_offers_from_lines(iter(lines),today=date(2026,12,25))
+    b,_,_,_=promos.feed_offers_from_lines(iter(lines),today=date(2026,12,25))
+    c,_,_,_=promos.feed_offers_from_lines(iter(lines),today=date(2026,12,26))
+    assert [o["name"] for o in a]==[o["name"] for o in b]
+    assert len(a)==6 and [o["name"] for o in a]!=[o["name"] for o in c]
+
+def test_feed_promos_prioritaires_sur_selection():
+    offers,_,_,diag=promos.feed_offers_from_lines(iter(FEED_CSV))
+    assert diag["mode"]=="promos" and len(offers)==1 and offers[0]["kind"]=="promo"

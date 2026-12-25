@@ -28,7 +28,9 @@ Variables d'environnement :
 - PROMOS_HOME_PAGE_ID : id de la page d'accueil (défaut 150).
 - ADMITAD_FEED_URL : URL d'export CSV du flux produits Admitad France
   (secret GitHub, jamais dans le code). Plan B si 0 coupon FR : produits
-  remisés streamés ligne à ligne, sans charger tout le flux.
+  remisés streamés ; si le flux n'a ni oldprice ni discount, fallback
+  honnête « Sélection pièces du jour » (prix du flux, aucune remise
+  annoncée), catégories utiles, prix bas, rotation quotidienne.
 - PROMOS_DRY_RUN=1 : récupère et affiche le bloc sans publier.
 """
 
@@ -43,7 +45,7 @@ import os
 import re
 import sys
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import requests
 
@@ -187,6 +189,44 @@ AUTO_KEYWORDS = (
     "support téléphone", "chargeur auto", "booster", "gonfleur",
 )
 
+SELECTION_GROUPS = (
+    ("Freinage", ("frein", "plaquette", "disque")),
+    ("Batteries", ("batterie",)),
+    ("Filtres", ("filtre",)),
+    ("Essuie-glaces", ("essuie",)),
+    ("Éclairage", ("phare", "feu ", "ampoule")),
+    ("Moteur", ("bougie", "courroie", "alternateur", "demarreur", "démarreur", "huile")),
+    ("Suspension", ("amortisseur", "suspension")),
+    ("Accessoires auto", ("gps auto", "autoradio", "dashcam", "support telephone", "support téléphone", "chargeur auto", "booster", "gonfleur", "accessoire auto")),
+)
+SELECTION_PRICE_MIN, SELECTION_PRICE_MAX = 3.0, 100.0
+SELECTION_KEEP_PER_GROUP = 20
+
+def _selection_group(hay):
+    for label, keys in SELECTION_GROUPS:
+        if any(k in hay for k in keys):
+            return label
+    return ""
+
+def _pick_selection(pool, today):
+    """Rotation déterministe des catégories selon le jour, prix croissant."""
+    labels = [label for label, _ in SELECTION_GROUPS if pool.get(label)]
+    if not labels:
+        return []
+    start = today.toordinal() % len(SELECTION_GROUPS)
+    order = [label for label, _ in SELECTION_GROUPS[start:] + SELECTION_GROUPS[:start] if label in labels]
+    picked, idx = [], 0
+    while len(picked) < MAX_OFFERS:
+        progressed = False
+        for label in order:
+            items = pool[label]
+            if idx < len(items) and len(picked) < MAX_OFFERS:
+                picked.append(items[idx]); progressed = True
+        if not progressed:
+            break
+        idx += 1
+    return picked
+
 def _first(row, *names):
     for n in names:
         v = row.get(n)
@@ -209,7 +249,7 @@ def _price(value):
 def _fmt_eur(value):
     return f"{value:.2f}".replace(".", ",") + " €"
 
-def feed_offers_from_lines(lines):
+def feed_offers_from_lines(lines, today=None):
     """Parse CSV Admitad; retourne (offres, rejets, lignes, diagnostic)."""
     iterator = iter(lines)
     first = next(iterator, "")
@@ -224,6 +264,7 @@ def feed_offers_from_lines(lines):
         return [], {"entete_absente": 1}, 0, {"format":"csv","csv_headers":[],"rows":0}
     reader.fieldnames = [_norm(f).replace(" ", "_") for f in reader.fieldnames]
     rejected, heap, seen, rows = {}, [], set(), 0
+    pool, pool_seen = {}, set()
     def reject(r): rejected[r] = rejected.get(r, 0) + 1
     for raw in reader:
         rows += 1
@@ -244,6 +285,12 @@ def feed_offers_from_lines(lines):
             reject("devise_non_eur"); continue
         if price is None or price <= 0:
             reject("prix_absent"); continue
+        available = _norm(_first(row, "available", "availability", "in_stock", "stock"))
+        if available in {"0", "false", "no", "non", "out of stock", "rupture"}:
+            reject("indisponible"); continue
+        hay = _norm(category + " " + name)
+        if not any(k in hay for k in AUTO_KEYWORDS):
+            reject("categorie_non_auto"); continue
         pct = None
         if old and old > price:
             pct = round((1 - price / old) * 100)
@@ -251,10 +298,32 @@ def feed_offers_from_lines(lines):
             pct = round(discount_val)
             old = old if old and old > price else None
         else:
-            reject("non_remise"); continue
-        hay = _norm(category + " " + name)
-        if not any(k in hay for k in AUTO_KEYWORDS):
-            reject("categorie_non_auto"); continue
+            # Candidat fallback sélection honnête, utilisé seulement si
+            # aucun produit remisé n'est trouvé dans tout le flux lu.
+            group = _selection_group(hay)
+            key = (_norm(name), link)
+            if not group:
+                reject("selection_categorie_non_retenue")
+            elif not (SELECTION_PRICE_MIN <= price <= SELECTION_PRICE_MAX):
+                reject("selection_prix_hors_plage")
+            elif key in pool_seen:
+                reject("doublon_produit")
+            else:
+                pool_seen.add(key)
+                image = _first(row, "picture", "image", "image_link", "img")
+                vendor = _first(row, "vendor", "brand", "marque")
+                desc = " · ".join(x for x in (group, vendor) if x)
+                cand = {"name": name, "description": desc, "discount": "",
+                        "promocode": "", "link": link, "date_end": "",
+                        "source": "admitad-feed-selection", "kind": "selection",
+                        "price_label": _fmt_eur(price), "old_price_label": "",
+                        "image": image if image.startswith("https://") else "",
+                        "_price": price, "_group": group}
+                items = pool.setdefault(group, [])
+                items.append(cand)
+                items.sort(key=lambda o: (o["_price"], _norm(o["name"])))
+                del items[SELECTION_KEEP_PER_GROUP:]
+            continue
         key = (_norm(name), link)
         if key in seen:
             reject("doublon_produit"); continue
@@ -262,7 +331,7 @@ def feed_offers_from_lines(lines):
         image = _first(row, "picture", "image", "image_link", "img")
         offer = {"name": name, "description": category, "discount": f"-{pct}%",
                  "promocode": "", "link": link, "date_end": "",
-                 "source": "admitad-feed", "price_label": _fmt_eur(price),
+                 "source": "admitad-feed", "kind": "promo", "price_label": _fmt_eur(price),
                  "old_price_label": _fmt_eur(old) if old else "",
                  "image": image if image.startswith("https://") else ""}
         item = (pct, -price, rows, offer)
@@ -271,7 +340,23 @@ def feed_offers_from_lines(lines):
         elif item[:2] > heap[0][:2]:
             heapq.heapreplace(heap, item)
     offers = [x[3] for x in sorted(heap, key=lambda x: (-x[0], x[1]))[:MAX_OFFERS]]
-    diag={"format":"csv","csv_headers":reader.fieldnames,"rows":rows}
+    mode = "promos" if offers else "aucune"
+    if not offers and pool:
+        offers = _pick_selection(pool, today or date.today())
+        for o in offers:
+            o.pop("_price", None); o.pop("_group", None)
+        if offers:
+            mode = "selection"
+            # Les candidats non remisés deviennent la sélection : ce ne
+            # sont plus des rejets, mais on garde la trace du mode.
+            rejected.pop("non_remise", None)
+    else:
+        # Des promos existent : les non-remisés restent des rejets comptés.
+        n_pool = sum(len(v) for v in pool.values())
+        if n_pool:
+            rejected["non_remise"] = rejected.get("non_remise", 0) + n_pool
+    diag={"format":"csv","csv_headers":reader.fieldnames,"rows":rows,"mode":mode,
+          "selection_categories":sorted(pool) if mode=="selection" else []}
     return offers, rejected, rows, diag
 
 def _xml_offers(chunks):
@@ -305,7 +390,7 @@ def _xml_offers(chunks):
     offers=sorted(offers,key=lambda o:-int(o["discount"].strip("-%")))[:MAX_OFFERS]
     return offers,rejected,rows,{"format":"xml","csv_headers":[],"rows":rows}
 
-def fetch_feed_offers(feed_url, session=requests):
+def fetch_feed_offers(feed_url, session=requests, today=None):
     resp = session.get(feed_url, stream=True, timeout=(10, 60),
                        headers={"User-Agent": "AutoDetails promos bot"})
     ctype=(resp.headers.get("Content-Type","") if getattr(resp,"headers",None) else "").split(";")[0].strip().lower()
@@ -333,7 +418,7 @@ def fetch_feed_offers(feed_url, session=requests):
                 while "\n" in buf:
                     line,buf=buf.split("\n",1); yield line.rstrip("\r")
             if buf: yield buf
-        offers,rejected,rows,d=feed_offers_from_lines(lines())
+        offers,rejected,rows,d=feed_offers_from_lines(lines(), today=today)
     return offers,rejected,rows,{**diag,**d}
 
 
@@ -352,13 +437,14 @@ def render_block(offers: list[dict], ebay_link: str, today_label: str) -> str:
             extra += f'<p class="promo-prix">{html.escape(o["price_label"])}{old}</p>'
         if o["date_end"]:
             extra += f'<p>Valable jusqu\'au {html.escape(o["date_end"])}</p>'
+        link_label = "Voir le produit" if o.get("kind") == "selection" else "Voir l'offre"
         cards.append(
             '<div class="promo-carte">'
             f"<h3>{html.escape(o['name'])}</h3>"
             f"<p>{html.escape(o['description'])}</p>{extra}"
             f'<a href="{html.escape(o["link"], quote=True)}" '
             'rel="sponsored nofollow noopener" target="_blank">'
-            "Voir l'offre</a></div>"
+            f"{link_label}</a></div>"
         )
     if ebay_link.startswith("https://"):
         cards.append(
@@ -368,11 +454,15 @@ def render_block(offers: list[dict], ebay_link: str, today_label: str) -> str:
             'rel="sponsored nofollow noopener" target="_blank">'
             "Voir les offres</a></div>"
         )
+    selection = bool(offers) and all(o.get("kind") == "selection" for o in offers)
+    title = "Sélection pièces du jour" if selection else "Promos pièces auto du jour"
+    intro = ("Prix relevés dans le flux du marchand, sans remise annoncée. "
+             if selection else "")
     return (
         f"{MARKER_START}\n"
         '<section class="promos-du-jour">'
-        f"<h2>Promos pièces auto du jour — {html.escape(today_label)}</h2>"
-        "<p>Liens d'affiliation : si vous achetez via ces liens, "
+        f"<h2>{title} — {html.escape(today_label)}</h2>"
+        f"<p>{intro}Liens d'affiliation : si vous achetez via ces liens, "
         "AutoDetails peut recevoir une commission, sans surcoût pour vous.</p>"
         + "".join(cards)
         + "</section>\n"
@@ -441,6 +531,7 @@ def main() -> int:
             journal["feed_diag"] = feed_diag
             journal["rejected_feed"] = feed_rejected
             journal["sources"].append(f"admitad-feed:{feed_rows} lignes")
+            journal["mode"] = feed_diag.get("mode", "")
         if not offers:
             journal["error"] = "0 offre valide : bloc existant inchangé"
             print(json.dumps(journal, ensure_ascii=False))
