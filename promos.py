@@ -46,6 +46,7 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timezone
+from urllib.parse import parse_qsl, quote_plus, urlencode, urlparse, urlunparse
 
 import requests
 
@@ -250,6 +251,74 @@ def _pick_selection(pool, today):
             idx += 1
     return picked
 
+def _search_keyword(name: str, vendor: str = "") -> str:
+    """Mot-clé recherche AutoDoc : marque + référence extraite du nom.
+
+    Ex. « RIDEX 54B0004 Vis, disque de frein » (vendor RIDEX)
+    -> « RIDEX 54B0004 ». Sans référence identifiable, repli sur
+    marque + premiers mots significatifs du nom.
+    """
+    tokens = re.findall(r"[A-Za-zÀ-ÿ0-9]+(?:[-/][A-Za-z0-9]+)*", name or "")
+    brand = " ".join(str(vendor or "").split())
+    if not brand and tokens and tokens[0].isalpha() and len(tokens[0]) >= 3:
+        brand = tokens[0]
+    reference = ""
+    for token in tokens:
+        if _norm(token) == _norm(brand):
+            continue
+        if not any(ch.isdigit() for ch in token):
+            continue
+        # Référence fabricant : alphanumérique (54B0004, FAA-004JM)
+        # ou numéro long (61307). Évite dimensions courtes type 70Ah/600mm
+        # seulement si un meilleur candidat suit ; sinon on la garde.
+        if any(ch.isalpha() for ch in token) and len(token) >= 4:
+            reference = token
+            break
+        if token.isdigit() and len(token) >= 4:
+            reference = token
+            break
+        if not reference:
+            reference = token
+    if brand and reference:
+        keyword = f"{brand} {reference}"
+    elif reference:
+        keyword = reference
+    else:
+        words = [t for t in tokens if _norm(t) != _norm(brand)][:3]
+        keyword = " ".join(x for x in [brand, *words] if x)
+    return " ".join(keyword.split())[:80].strip()
+
+
+def _selection_search_link(link: str, name: str, vendor: str = "") -> tuple[str, bool]:
+    """Remplace le `ulp` produit (défectueux) par une recherche AutoDoc.
+
+    La base de tracking Admitad (hôte, chemin, f_id et autres paramètres)
+    est conservée telle quelle ; seul le paramètre `ulp` devient
+    https://www.auto-doc.fr/search?keyword=<marque+référence>.
+    Sans `ulp`, il est ajouté au lien tracké. Retourne (lien, réécrit).
+    """
+    keyword = _search_keyword(name, vendor)
+    if not keyword:
+        return link, False
+    search_url = "https://www.auto-doc.fr/search?keyword=" + quote_plus(keyword)
+    parsed = urlparse(link)
+    if parsed.scheme != "https" or not parsed.netloc:
+        return link, False
+    params = parse_qsl(parsed.query, keep_blank_values=True)
+    rewritten = False
+    new_params = []
+    for key, value in params:
+        if key == "ulp":
+            new_params.append((key, search_url))
+            rewritten = True
+        else:
+            new_params.append((key, value))
+    if not rewritten:
+        new_params.append(("ulp", search_url))
+        rewritten = True
+    return urlunparse(parsed._replace(query=urlencode(new_params))), rewritten
+
+
 def _first(row, *names):
     for n in names:
         v = row.get(n)
@@ -338,12 +407,16 @@ def feed_offers_from_lines(lines, today=None):
                 image = _first(row, "picture", "image", "image_link", "img")
                 vendor = _first(row, "vendor", "brand", "marque")
                 desc = " · ".join(x for x in (group, vendor) if x)
+                # ulp produit du flux défectueux : recherche AutoDoc
+                # marque+référence, tracking Admitad conservé.
+                search_link, link_rewritten = _selection_search_link(link, name, vendor)
                 cand = {"name": name, "description": desc, "discount": "",
-                        "promocode": "", "link": link, "date_end": "",
+                        "promocode": "", "link": search_link, "date_end": "",
                         "source": "admitad-feed-selection", "kind": "selection",
                         "price_label": _fmt_eur(price), "old_price_label": "",
                         "image": image if image.startswith("https://") else "",
-                        "_price": price, "_group": group, "_vendor": vendor}
+                        "_price": price, "_group": group, "_vendor": vendor,
+                        "_link_rewritten": link_rewritten}
                 items = pool.setdefault(group, [])
                 items.append(cand)
                 items.sort(key=lambda o: (o["_price"], _norm(o["name"])))
@@ -366,10 +439,13 @@ def feed_offers_from_lines(lines, today=None):
             heapq.heapreplace(heap, item)
     offers = [x[3] for x in sorted(heap, key=lambda x: (-x[0], x[1]))[:MAX_OFFERS]]
     mode = "promos" if offers else "aucune"
+    selection_links_rewritten = 0
     if not offers and pool:
         offers = _pick_selection(pool, today or date.today())
+        selection_links_rewritten = sum(1 for o in offers if o.get("_link_rewritten"))
         for o in offers:
             o.pop("_price", None); o.pop("_group", None); o.pop("_vendor", None)
+            o.pop("_link_rewritten", None)
         if offers:
             mode = "selection"
             # Les candidats non remisés deviennent la sélection : ce ne
@@ -381,7 +457,9 @@ def feed_offers_from_lines(lines, today=None):
         if n_pool:
             rejected["non_remise"] = rejected.get("non_remise", 0) + n_pool
     diag={"format":"csv","csv_headers":reader.fieldnames,"rows":rows,"mode":mode,
-          "selection_categories":sorted(pool) if mode=="selection" else []}
+          "selection_categories":sorted(pool) if mode=="selection" else [],
+          "selection_link_mode":"recherche_auto_doc_marque_reference" if mode=="selection" else "",
+          "selection_links_rewritten":selection_links_rewritten if mode=="selection" else 0}
     return offers, rejected, rows, diag
 
 def _xml_offers(chunks):

@@ -326,3 +326,39 @@ def test_feed_selection_diversite_marques():
     offers,_,_,diag=promos.feed_offers_from_lines(iter(lines),today=date(2026,12,25))
     vendors=[o["description"].split(" · ")[-1] for o in offers]
     assert len(offers)==6 and len(set(vendors))>=5
+
+def test_selection_search_keyword_marque_reference():
+    assert promos._search_keyword("RIDEX 54B0004 Vis, disque de frein", "RIDEX") == "RIDEX 54B0004"
+    assert promos._search_keyword("ASHIKA FAA-004JM Filtre d'habitacle", "ASHIKA") == "ASHIKA FAA-004JM"
+    assert promos._search_keyword("CARCOMMERCE 61307 Réhausseur", "CARCOMMERCE") == "CARCOMMERCE 61307"
+    assert promos._search_keyword("Plaquettes de frein avant", "Bosch") == "Bosch Plaquettes de frein"
+
+def test_selection_search_link_remplace_ulp_garde_tracking():
+    from urllib.parse import parse_qs, urlparse
+    link = "https://dorinebeaumont.com/g/abc123/?f_id=26907&ulp=https%3A%2F%2Fwww.auto-doc.fr%2Fridex%2F21023929"
+    new, rewritten = promos._selection_search_link(link, "RIDEX 54B0004 Vis, disque de frein", "RIDEX")
+    parsed = urlparse(new)
+    params = parse_qs(parsed.query)
+    assert rewritten is True
+    assert parsed.netloc == "dorinebeaumont.com" and parsed.path == "/g/abc123/"
+    assert params["f_id"] == ["26907"]
+    assert params["ulp"] == ["https://www.auto-doc.fr/search?keyword=RIDEX+54B0004"]
+    assert "21023929" not in new
+
+def test_feed_selection_liens_recherche_et_journal():
+    from datetime import date
+    from urllib.parse import parse_qs, urlparse
+    lines=[
+      "available;category_name;currencyId;name;picture;price;url;vendor",
+      "true;Freinage;EUR;RIDEX 54B0004 Plaquettes de frein;;24,99;https://track.test/g/x/?f_id=26907&ulp=https%3A%2F%2Fwww.auto-doc.fr%2Fridex%2F999;RIDEX",
+      "true;Filtres;EUR;ASHIKA FAA-004JM Filtre habitacle;;12,50;https://track.test/g/y/?f_id=26907&ulp=https%3A%2F%2Fwww.auto-doc.fr%2Fashika%2F888;ASHIKA",
+    ]
+    offers,rejected,rows,diag=promos.feed_offers_from_lines(iter(lines),today=date(2026,12,25))
+    assert diag["mode"]=="selection"
+    assert diag["selection_link_mode"]=="recherche_auto_doc_marque_reference"
+    assert diag["selection_links_rewritten"]==len(offers)==2
+    ulps=[parse_qs(urlparse(o["link"]).query)["ulp"][0] for o in offers]
+    assert all(u.startswith("https://www.auto-doc.fr/search?keyword=") for u in ulps)
+    assert any("RIDEX+54B0004" in u for u in ulps)
+    assert all("f_id=26907" in o["link"] for o in offers)
+    assert all("_link_rewritten" not in o for o in offers)
