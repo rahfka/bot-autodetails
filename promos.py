@@ -413,7 +413,8 @@ def feed_offers_from_lines(lines, today=None):
                 cand = {"name": name, "description": desc, "discount": "",
                         "promocode": "", "link": search_link, "date_end": "",
                         "source": "admitad-feed-selection", "kind": "selection",
-                        "price_label": _fmt_eur(price), "old_price_label": "",
+                        # Flux sans sale_price : price peut etre le PVC, pas le prix de vente reel (constate 25/12). Jamais affiche.
+                        "price_label": "", "old_price_label": "", "price_verified": False,
                         "image": image if image.startswith("https://") else "",
                         "_price": price, "_group": group, "_vendor": vendor,
                         "_link_rewritten": link_rewritten}
@@ -459,7 +460,9 @@ def feed_offers_from_lines(lines, today=None):
     diag={"format":"csv","csv_headers":reader.fieldnames,"rows":rows,"mode":mode,
           "selection_categories":sorted(pool) if mode=="selection" else [],
           "selection_link_mode":"recherche_auto_doc_marque_reference" if mode=="selection" else "",
-          "selection_links_rewritten":selection_links_rewritten if mode=="selection" else 0}
+          "selection_links_rewritten":selection_links_rewritten if mode=="selection" else 0,
+          "selection_price_displayed":False if mode=="selection" else None,
+          "selection_price_reason":"flux_sans_sale_price_pvc_possible" if mode=="selection" else ""}
     return offers, rejected, rows, diag
 
 def _xml_offers(chunks):
@@ -549,12 +552,12 @@ def render_block(offers: list[dict], ebay_link: str, today_label: str) -> str:
             extra += f'<p>Code : <strong>{html.escape(o["promocode"])}</strong></p>'
         if o.get("image"):
             extra += f'<img src="{html.escape(o["image"], quote=True)}" alt="{html.escape(o["name"], quote=True)}" loading="lazy">'
-        if o.get("price_label"):
+        if o.get("price_label") and o.get("kind") != "selection":
             old = f' <s>{html.escape(o["old_price_label"])}</s>' if o.get("old_price_label") else ""
             extra += f'<p class="promo-prix">{html.escape(o["price_label"])}{old}</p>'
         if o["date_end"]:
             extra += f'<p>Valable jusqu\'au {html.escape(o["date_end"])}</p>'
-        link_label = "Voir le produit" if o.get("kind") == "selection" else "Voir l'offre"
+        link_label = "Voir le produit et son prix" if o.get("kind") == "selection" else "Voir l'offre"
         cards.append(
             '<div class="promo-carte">'
             f"<h3>{html.escape(o['name'])}</h3>"
@@ -573,7 +576,7 @@ def render_block(offers: list[dict], ebay_link: str, today_label: str) -> str:
         )
     selection = bool(offers) and all(o.get("kind") == "selection" for o in offers)
     title = "Sélection pièces du jour" if selection else "Promos pièces auto du jour"
-    intro = ("Prix relevés dans le flux du marchand, sans remise annoncée. "
+    intro = ("Sans remise annoncée : le prix de vente réel est affiché chez le marchand, le flux ne le garantissant pas. "
              if selection else "")
     return (
         f"{MARKER_START}\n"
