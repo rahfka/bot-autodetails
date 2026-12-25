@@ -144,3 +144,52 @@ def test_fetch_requests_france_french():
     assert promos.fetch_coupons("tok", "3040364", session=sess) == []
     params = sess.calls[0][2]["params"]
     assert params["region"] == "FR" and params["language"] == "fr"
+
+
+FEED_CSV = [
+    "name;price;oldprice;currencyId;url;category_name;picture",
+    "Plaquettes de frein Bosch;29,99;49,99;EUR;https://ad.admitad.com/g/frein/;Freinage;https://img.test/frein.jpg",
+    "Batterie auto 70Ah;89,00;89,00;EUR;https://ad.admitad.com/g/bat/;Batteries;",
+    "Robe été;19,99;39,99;EUR;https://ad.admitad.com/g/robe/;Mode;",
+    "Filtre à huile;9,50;15,00;USD;https://ad.admitad.com/g/filtre/;Filtres;",
+    "Essuie-glaces Bosch;14,99;;EUR;https://ad.admitad.com/g/essuie/;Essuie-glaces;",
+]
+
+
+def test_feed_streaming_discounted_auto_eur_only():
+    offers, rejected, rows = promos.feed_offers_from_lines(iter(FEED_CSV))
+    assert rows == 5
+    assert len(offers) == 1
+    assert offers[0]["name"].startswith("Plaquettes")
+    assert offers[0]["discount"] == "-40%"
+    assert offers[0]["price_label"] == "29,99 €"
+    assert offers[0]["old_price_label"] == "49,99 €"
+    assert rejected["non_remise"] == 2
+    assert rejected["categorie_non_auto"] == 1
+    assert rejected["devise_non_eur"] == 1
+
+
+def test_feed_discount_field_and_render_price_image():
+    lines = [
+        "title,price,discount,currency,link,category,image_link",
+        '"GPS auto écran",79.99,20,EUR,https://ad.admitad.com/g/gps/,Accessoire auto,https://img.test/gps.jpg',
+    ]
+    offers, rejected, rows = promos.feed_offers_from_lines(iter(lines))
+    assert len(offers) == 1 and offers[0]["discount"] == "-20%"
+    block = promos.render_block(offers, "", "25/12/2026")
+    assert "79,99 €" in block and "img.test/gps.jpg" in block
+    assert 'rel="sponsored nofollow noopener"' in block
+
+
+def test_feed_max_six_best_discounts():
+    lines = ["name;price;oldprice;currencyId;url;category_name"]
+    for i in range(10):
+        lines.append(f"Filtre à huile {i};{100-i};100;EUR;https://ad.admitad.com/g/{i}/;Filtres")
+    offers, rejected, rows = promos.feed_offers_from_lines(iter(lines))
+    assert len(offers) == 6
+    assert offers[0]["discount"] == "-9%"
+
+
+def test_feed_empty_fail_closed():
+    offers, rejected, rows = promos.feed_offers_from_lines(iter([]))
+    assert offers == [] and rows == 0 and rejected == {"flux_vide": 1}
