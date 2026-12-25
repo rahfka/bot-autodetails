@@ -6,7 +6,7 @@ Chaîne adaptée de bot-actutv09 (éprouvée en production) :
 - publication WordPress via l'API REST (mot de passe d'application),
   métadonnées SEO SureRank tolérantes, notification IndexNow ;
 - quotas quotidiens par rubrique comptés sur le jour de Paris via l'API WP
-  (Actualité 3, Design 2027 2 — 5 articles/jour maximum) ;
+  (Actualité 1, Design 2027 1 — 2 articles/jour maximum) ;
 - anti-doublon par similarité de jetons + revérification du titre final et
   du slug avant publication (correctif des doublons A9 du 17/12/2026) ;
 - attribution de la source (lien) dans chaque article ;
@@ -69,12 +69,12 @@ MAX_META_LEN = 155
 MIN_ARTICLE_WORDS = 400
 
 # Rubriques du site (slugs WordPress existants) et objectifs quotidiens
-# (jour de Paris) : 3 actualités, 2 design 2027 — 5 articles/jour.
+# (jour de Paris) : 1 actualité, 1 design 2027 — 2 articles/jour.
 # Menu site: Actualité, Design 2027, Accessoires auto (page affiliation),
 # Pièces par véhicule (sélecteur) ; seuls les 2 premiers sont éditoriaux.
 CATEGORIES = {
-    "actualite": {"name": "Actualité", "target": 3},
-    "design-2027": {"name": "Design 2027", "target": 2},
+    "actualite": {"name": "Actualité", "target": 1},
+    "design-2027": {"name": "Design 2027", "target": 1},
 }
 ALLOWED_CATEGORIES = [c["name"] for c in CATEGORIES.values()]
 DEFAULT_CATEGORY_SLUG = "actualite"
@@ -927,6 +927,32 @@ def build_faq_block(faq: list[dict]) -> str:
     return "\n".join(parts)
 
 
+MERCHANT_DOMAINS = ("auto-doc.fr","autodoc.","ebay.","amazon.","oscaro.","mister-auto.","carter-cash.","norauto.","feuvert.","euromaster.","speedy.","midas.")
+AFFILIATE_MARKERS = ("admitad","zanox","dorinebeaumont","campid=","partnernetwork","awin","tradedoubler","effiliation")
+
+def enforce_affiliate_links(html_text: str) -> str:
+    """Sélecteur/guides/articles: pièce = affiliation trackée uniquement.
+    Lien marchand non affilié -> texte seul. Lien affilié -> sponsored."""
+    if not html_text:
+        return html_text
+    try:
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(html_text, "html.parser")
+    except Exception:
+        return html_text
+    changed=False
+    for a in soup.find_all("a", href=True):
+        href=str(a.get("href") or "")
+        low=href.lower()
+        is_merchant=any(d in low for d in MERCHANT_DOMAINS)
+        is_affiliate=any(m in low for m in AFFILIATE_MARKERS)
+        if is_merchant and not is_affiliate:
+            a.unwrap(); changed=True
+        elif is_affiliate:
+            a["rel"]="sponsored nofollow noopener"; a["target"]="_blank"; changed=True
+    return str(soup) if changed else html_text
+
+
 def enrich_article_html(
     html_content: str,
     related: list[dict],
@@ -935,7 +961,7 @@ def enrich_article_html(
 ) -> str:
     """Ajoute les liens internes au milieu de l'article et la FAQ en
     fin d'article, une seule fois (marqueur d'idempotence)."""
-    content = (html_content or "").strip()
+    content = enforce_affiliate_links((html_content or "").strip())
     if SEO_ENRICH_MARKER in content:
         return content
     links_block = build_internal_links_block(related, guides)
@@ -1492,7 +1518,7 @@ def rewrite_article_seo(
     - FAQ : Ajoute une clé "faq" : exactement 3 questions fréquentes qu'un automobiliste se poserait sur ce sujet, terminées par « ? », avec des réponses de 25 à 55 mots appuyées UNIQUEMENT sur les faits du texte source (aucun chiffre inventé ; si le texte ne répond pas, ne pose pas la question).
 
     {category_guidance}
-    Maillage commercial seulement si pertinent : accessoires auto en affiliation et pièces par véhicule, sans lien marchand inventé.
+    Maillage commercial seulement si pertinent : accessoires auto et pièces par véhicule. Tout lien marchand/pièce doit être un lien d’affiliation tracké (Admitad/eBay Partner) avec rel="sponsored nofollow noopener" ; aucun lien marchand direct non affilié, aucun lien inventé. À défaut de lien tracké, lier uniquement la page interne sélecteur/guide.
 
     {linking_instructions}
 
@@ -2678,7 +2704,7 @@ def run() -> None:
 
     # Quotas journaliers (jour de Paris) : un run répété ou décalé ne republie
     # pas ce qui est déjà paru aujourd'hui. Quota inconnu (None) = pas de publication.
-    # Objectifs : Nouveautés 3, Design 1, Technologie 1 (5 articles/jour max).
+    # Objectifs : Actualité 1, Design 2027 1 (2 articles/jour max).
     day_start_iso, _afternoon_start_iso = paris_day_bounds_utc()
     done_by_slug: dict[str, int] = {}
     for slug, cat_id in category_ids.items():

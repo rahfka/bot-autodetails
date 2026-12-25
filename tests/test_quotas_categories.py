@@ -58,24 +58,24 @@ def test_paris_day_bounds_hiver_et_ete():
 
 
 def test_daily_quota_remaining_debut_de_journee():
-    assert bot.daily_quota_remaining({}) == {"actualite": 3, "design-2027": 2}
+    assert bot.daily_quota_remaining({}) == {"actualite": 1, "design-2027": 1}
 
 
 def test_daily_quota_remaining_partiel():
-    assert bot.daily_quota_remaining({"actualite": 2, "design-2027": 1}) == {
-        "actualite": 1, "design-2027": 1}
+    assert bot.daily_quota_remaining({"actualite": 1, "design-2027": 0}) == {
+        "actualite": 0, "design-2027": 1}
 
 
 def test_daily_quota_remaining_jamais_negatif():
     remaining = bot.daily_quota_remaining({"actualite": 9, "design-2027": 3})
     assert remaining == {"actualite": 0, "design-2027": 0}
-    assert sum(bot.daily_quota_remaining({}).values()) == 5
+    assert sum(bot.daily_quota_remaining({}).values()) == 2
 
 
 def test_quotas_snapshot():
-    snap = bot.quotas_snapshot({"actualite": 2})
-    assert snap["actualite"] == {"done": 2, "target": 3}
-    assert snap["design-2027"] == {"done": 0, "target": 2}
+    snap = bot.quotas_snapshot({"actualite": 1})
+    assert snap["actualite"] == {"done": 1, "target": 1}
+    assert snap["design-2027"] == {"done": 0, "target": 1}
 
 
 # ------------------------------------------------------- mapping catégories

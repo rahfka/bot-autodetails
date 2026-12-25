@@ -80,7 +80,7 @@ def test_publish_candidate_bloque_le_doublon_apres_reecriture(monkeypatch):
         "source_name": "x.test",
     }
     title, cat, indexed, status = bot.publish_candidate(
-        item, list(PUBLIES), [], {"actualite": 3}
+        item, list(PUBLIES), [], {"actualite": 1}
     )
     assert title is None and cat is None and status == "doublon"
 
@@ -115,7 +115,7 @@ def test_publish_candidate_bloque_slug_deja_pris(monkeypatch):
             "source_name": "x.test",
         }
         title, cat, indexed, status = bot.publish_candidate(
-            item, list(PUBLIES), [], {"actualite": 3}
+            item, list(PUBLIES), [], {"actualite": 1}
         )
         assert title is None and status == "doublon"
     finally:

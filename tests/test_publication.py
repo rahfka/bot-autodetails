@@ -79,7 +79,7 @@ def test_publish_candidate_attribue_la_source(monkeypatch):
         "category_slug": "actualite",
         "source_name": "Motor1",
     }
-    title, cat, indexed, status = bot.publish_candidate(item, [], [], {"actualite": 3})
+    title, cat, indexed, status = bot.publish_candidate(item, [], [], {"actualite": 1})
     assert title == "Dacia Sandero : une version hybride annoncée"
     assert cat == "Nouveautés"
     content = posted["json"]["content"]
