@@ -294,3 +294,35 @@ def test_publish_homepage_headers_navigateur_context_edit(monkeypatch):
         assert kw["headers"]["Accept"] == "application/json"
         assert kw["headers"]["Referer"] == "https://www.autodetails.fr/"
     assert calls[1][2]["headers"]["Content-Type"] == "application/json"
+
+
+def test_feed_selection_qualite_prix_min_et_triviaux():
+    from datetime import date
+    lines=[
+      "available;category_name;currencyId;name;picture;price;url;vendor",
+      "true;Freinage;EUR;Vis disque de frein;;9,99;https://ad.test/1;Bosch",
+      "true;Freinage;EUR;Plaquettes de frein;;7,99;https://ad.test/2;Bosch",
+      "true;Éclairage;EUR;Ampoule phare H7;;12,00;https://ad.test/3;Osram",
+      "true;Batteries;EUR;Cosse batterie;;15,00;https://ad.test/4;Varta",
+      "true;Freinage;EUR;Plaquettes de frein avant;;24,99;https://ad.test/5;Bosch",
+      "true;Embrayage;EUR;Kit embrayage;;99,00;https://ad.test/6;Valeo",
+    ]
+    offers,rejected,rows,diag=promos.feed_offers_from_lines(iter(lines),today=date(2026,12,25))
+    names=[o["name"] for o in offers]
+    assert "Plaquettes de frein avant" in names and "Kit embrayage" in names
+    assert not any(x in names for x in ("Vis disque de frein","Plaquettes de frein","Ampoule phare H7","Cosse batterie"))
+    assert rejected.get("selection_piece_triviale")==3
+    assert rejected.get("selection_prix_hors_plage")==1
+
+def test_feed_selection_diversite_marques():
+    from datetime import date
+    lines=["available;category_name;currencyId;name;picture;price;url;vendor"]
+    data=[("Freinage","Plaquettes frein","Bosch"),("Filtres","Filtre huile","Bosch"),
+          ("Essuie-glaces","Essuie-glaces","Bosch"),("Batteries","Batterie auto","Varta"),
+          ("Moteur","Bougie allumage","NGK"),("Suspension","Amortisseur","Monroe"),
+          ("Embrayage","Kit embrayage","Valeo"),("Éclairage","Phare avant","Valeo")]
+    for i,(cat,name,vendor) in enumerate(data):
+        lines.append(f"true;{cat};EUR;{name};;{20+i},00;https://ad.test/{i};{vendor}")
+    offers,_,_,diag=promos.feed_offers_from_lines(iter(lines),today=date(2026,12,25))
+    vendors=[o["description"].split(" · ")[-1] for o in offers]
+    assert len(offers)==6 and len(set(vendors))>=5

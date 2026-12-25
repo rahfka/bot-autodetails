@@ -194,12 +194,23 @@ SELECTION_GROUPS = (
     ("Batteries", ("batterie",)),
     ("Filtres", ("filtre",)),
     ("Essuie-glaces", ("essuie",)),
-    ("Éclairage", ("phare", "feu ", "ampoule")),
+    ("Éclairage", ("phare", "feu ", "optique", "antibrouillard")),
     ("Moteur", ("bougie", "courroie", "alternateur", "demarreur", "démarreur", "huile")),
-    ("Suspension", ("amortisseur", "suspension")),
+    ("Suspension", ("amortisseur", "suspension", "rotule", "triangle")),
+    ("Embrayage", ("embrayage", "volant moteur")),
+    ("Direction", ("direction", "rotule de direction", "crémaillère", "cremaillere")),
+    ("Refroidissement", ("radiateur", "pompe a eau", "pompe à eau", "thermostat")),
+    ("Échappement", ("echappement", "échappement", "silencieux", "catalyseur")),
     ("Accessoires auto", ("gps auto", "autoradio", "dashcam", "support telephone", "support téléphone", "chargeur auto", "booster", "gonfleur", "accessoire auto")),
 )
-SELECTION_PRICE_MIN, SELECTION_PRICE_MAX = 3.0, 100.0
+SELECTION_PRICE_MIN, SELECTION_PRICE_MAX = 8.0, 100.0
+# Petites pièces sans intérêt éditorial/commercial en sélection homepage.
+SELECTION_TRIVIAL = ("vis", "boulon", "ecrou", "écrou", "rondelle", "cosse",
+    "ampoule", "fusible", "collier", "agrafe", "clip", "rivet", "goujon")
+
+def _is_trivial(name):
+    tokens = set(re.findall(r"[a-zà-ÿ]+", _norm(name)))
+    return bool(tokens & set(SELECTION_TRIVIAL))
 SELECTION_KEEP_PER_GROUP = 20
 
 def _selection_group(hay):
@@ -213,18 +224,30 @@ def _pick_selection(pool, today):
     labels = [label for label, _ in SELECTION_GROUPS if pool.get(label)]
     if not labels:
         return []
-    start = today.toordinal() % len(SELECTION_GROUPS)
-    order = [label for label, _ in SELECTION_GROUPS[start:] + SELECTION_GROUPS[:start] if label in labels]
-    picked, idx = [], 0
-    while len(picked) < MAX_OFFERS:
-        progressed = False
-        for label in order:
-            items = pool[label]
-            if idx < len(items) and len(picked) < MAX_OFFERS:
-                picked.append(items[idx]); progressed = True
-        if not progressed:
-            break
-        idx += 1
+    start = today.toordinal() % len(labels)
+    order = labels[start:] + labels[:start]
+    picked, used_vendors, used_ids = [], set(), set()
+    # 1er passage : une catégorie à la fois, marque pas encore utilisée.
+    for allow_repeat_vendor in (False, True):
+        idx = 0
+        while len(picked) < MAX_OFFERS:
+            progressed = False
+            for label in order:
+                if len(picked) >= MAX_OFFERS:
+                    break
+                for item in pool[label][idx:idx + 1]:
+                    vendor = _norm(item.get("_vendor"))
+                    if id(item) in used_ids:
+                        continue
+                    if vendor and vendor in used_vendors and not allow_repeat_vendor:
+                        continue
+                    picked.append(item); used_ids.add(id(item))
+                    if vendor:
+                        used_vendors.add(vendor)
+                    progressed = True
+            if not progressed:
+                break
+            idx += 1
     return picked
 
 def _first(row, *names):
@@ -302,7 +325,9 @@ def feed_offers_from_lines(lines, today=None):
             # aucun produit remisé n'est trouvé dans tout le flux lu.
             group = _selection_group(hay)
             key = (_norm(name), link)
-            if not group:
+            if _is_trivial(name):
+                reject("selection_piece_triviale")
+            elif not group:
                 reject("selection_categorie_non_retenue")
             elif not (SELECTION_PRICE_MIN <= price <= SELECTION_PRICE_MAX):
                 reject("selection_prix_hors_plage")
@@ -318,7 +343,7 @@ def feed_offers_from_lines(lines, today=None):
                         "source": "admitad-feed-selection", "kind": "selection",
                         "price_label": _fmt_eur(price), "old_price_label": "",
                         "image": image if image.startswith("https://") else "",
-                        "_price": price, "_group": group}
+                        "_price": price, "_group": group, "_vendor": vendor}
                 items = pool.setdefault(group, [])
                 items.append(cand)
                 items.sort(key=lambda o: (o["_price"], _norm(o["name"])))
@@ -344,7 +369,7 @@ def feed_offers_from_lines(lines, today=None):
     if not offers and pool:
         offers = _pick_selection(pool, today or date.today())
         for o in offers:
-            o.pop("_price", None); o.pop("_group", None)
+            o.pop("_price", None); o.pop("_group", None); o.pop("_vendor", None)
         if offers:
             mode = "selection"
             # Les candidats non remisés deviennent la sélection : ce ne
