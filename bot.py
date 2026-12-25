@@ -1629,10 +1629,47 @@ def _upload_image_bytes(img_data: bytes, filename: str, content_type: str, alt_d
     return None, ""
 
 
-def _fetch_unsplash_photo(keyword: str, unsplash_key: str) -> tuple[bytes, str, str, str] | None:
-    """Cherche une photo Unsplash ; renvoie (octets, type, nom fichier, légende)."""
-    fallbacks = ["electric car", "sports car", "car interior"]
-    keywords_to_try = [kw for kw in [keyword, *fallbacks] if kw]
+_CATEGORY_IMAGE_FALLBACKS = {
+    "nouveautes": ["new electric car", "modern suv road", "city car street"],
+    "design": ["concept car design", "car interior design", "classic car detail"],
+    "technologie": ["electric car charging station", "car dashboard technology", "autonomous car sensor"],
+}
+
+
+def _unsplash_identity_keys(photo: dict) -> set[str]:
+    """Identités comparables d'une photo Unsplash (anti-réutilisation).
+
+    Le 25/12/2026, 5 articles affichaient la même image de recharge :
+    la recherche ne demandait qu'un résultat (per_page=1), toujours le
+    premier pour « electric car », téléversé sous le nom générique
+    « autodetails.jpg » que l'anti-doublon ne pouvait pas reconnaître.
+    L'identifiant Unsplash part désormais dans le nom de fichier et la
+    légende, donc dans le slug/titre du média WordPress.
+    """
+    keys: set[str] = set()
+    photo_id = str((photo or {}).get("id") or "").strip()
+    if photo_id:
+        keys.add(_image_key_tokens(f"unsplash {photo_id}"))
+    page = str(((photo or {}).get("links") or {}).get("html") or "")
+    match = re.search(r"unsplash\.com/photos/([^/?#]+)", page)
+    if match:
+        keys.add(_image_key_tokens(f"unsplash {match.group(1)}"))
+    return {k for k in keys if len(k.split()) >= 2}
+
+
+def _fetch_unsplash_photo(keyword: str, unsplash_key: str, category_slug: str = "") -> tuple[bytes, str, str, str] | None:
+    """Cherche une photo Unsplash non utilisée récemment.
+
+    20 résultats par mot-clé, exclusion des identités déjà en
+    médiathèque récente ou utilisées dans le run, puis replis distincts
+    par catégorie avant d'abandonner.
+    """
+    fallbacks = _CATEGORY_IMAGE_FALLBACKS.get(category_slug) or ["electric car", "sports car", "car interior"]
+    keywords_to_try = []
+    for kw in [keyword, *fallbacks]:
+        if kw and kw not in keywords_to_try:
+            keywords_to_try.append(kw)
+    used = _used_image_titles()
     photo = None
     for kw in keywords_to_try:
         try:
@@ -1640,7 +1677,7 @@ def _fetch_unsplash_photo(keyword: str, unsplash_key: str) -> tuple[bytes, str, 
                 "https://api.unsplash.com/search/photos",
                 params={
                     "query": kw,
-                    "per_page": 1,
+                    "per_page": 20,
                     "orientation": "landscape",
                     "client_id": unsplash_key,
                 },
@@ -1648,9 +1685,16 @@ def _fetch_unsplash_photo(keyword: str, unsplash_key: str) -> tuple[bytes, str, 
             )
             res.raise_for_status()
             results = res.json().get("results") or []
-            if results:
-                photo = results[0]
+            for candidate in results:
+                if _unsplash_identity_keys(candidate) & used:
+                    continue
+                if candidate.get("urls", {}).get("regular"):
+                    photo = candidate
+                    break
+            if photo:
                 break
+            if results:
+                print(f"    [Images] Unsplash '{kw}' : résultats déjà utilisés, mot-clé suivant.")
         except Exception as e:
             print(f"    [Avertissement Unsplash '{kw}'] {e}")
     if not photo:
@@ -1660,6 +1704,7 @@ def _fetch_unsplash_photo(keyword: str, unsplash_key: str) -> tuple[bytes, str, 
         return None
     photographer = photo.get("user", {}).get("name", "Unsplash")
     photographer_url = photo.get("user", {}).get("links", {}).get("html", "https://unsplash.com")
+    photo_page = photo.get("links", {}).get("html") or "https://unsplash.com"
     download_location = photo.get("links", {}).get("download_location")
     if download_location:
         try:
@@ -1672,11 +1717,17 @@ def _fetch_unsplash_photo(keyword: str, unsplash_key: str) -> tuple[bytes, str, 
     except Exception as e:
         print(f"    [Erreur téléchargement image Unsplash] {e}")
         return None
+    # Réserver l'identité dès le choix : deux articles du même run ne
+    # peuvent pas reprendre la même photo, même si l'upload échoue ensuite.
+    used.update(_unsplash_identity_keys(photo))
+    photo_id = re.sub(r"[^A-Za-z0-9_-]+", "-", str(photo.get("id") or "photo")).strip("-") or "photo"
     caption = (
         f'Photo : <a href="{photographer_url}?utm_source=autodetails&utm_medium=referral" '
-        f'target="_blank" rel="noopener">{photographer}</a> / Unsplash'
+        f'target="_blank" rel="noopener">{photographer}</a> / '
+        f'<a href="{photo_page}?utm_source=autodetails&utm_medium=referral" '
+        f'target="_blank" rel="noopener">Unsplash</a>'
     )
-    return img_resp.content, "image/jpeg", "autodetails.jpg", caption
+    return img_resp.content, "image/jpeg", f"unsplash-{photo_id}.jpg", caption
 
 
 _WIKIMEDIA_ALLOWED_LICENSES = ("cc0", "public domain", "cc by ", "cc by-sa")
@@ -1779,8 +1830,13 @@ def _media_identity_keys(media: dict) -> set[str]:
     # confondre deux pièces LOC différentes (08198 contre un autre numéro).
     slug_base = re.sub(r"-\d+$", "", slug)
     slug_key = _image_key_tokens(slug_base.replace("-", " "))
-    if len(slug_key.split()) >= 3:
+    if len(slug_key.split()) >= 3 or slug_key.startswith("unsplash "):
         keys.add(slug_key)
+    elif slug_key == "autodetails":
+        # Ancien nom générique Unsplash : toutes ces images sont le même
+        # premier résultat réutilisé (25/12/2026). Clé commune pour que
+        # le rattrapage les détecte comme doublons et les remplace.
+        keys.add("autodetails generique")
     caption = str(((media or {}).get("caption") or {}).get("rendered") or "")
     match = re.search(r"/wiki/File:([^\"'<> ]+)", caption)
     if match:
@@ -1788,6 +1844,13 @@ def _media_identity_keys(media: dict) -> set[str]:
         caption_key = _image_key_tokens(filename)
         if len(caption_key.split()) >= 2:
             keys.add(caption_key)
+    match = re.search(r"unsplash\.com/photos/([^\"'<> ?#]+)", caption)
+    if match:
+        keys.add(_image_key_tokens(f"unsplash {unquote(match.group(1))}"))
+    source_url = str((media or {}).get("source_url") or "")
+    match = re.search(r"unsplash-([A-Za-z0-9_-]+)\.(?:jpg|jpeg|png|webp)", source_url)
+    if match:
+        keys.add(_image_key_tokens(f"unsplash {match.group(1)}"))
     return keys
 
 
@@ -1810,7 +1873,7 @@ def _used_image_titles() -> set[str]:
     try:
         res = requests.get(
             f"{WP_URL}/wp-json/wp/v2/media",
-            params={"per_page": 40, "media_type": "image", "_fields": "title,slug,caption"},
+            params={"per_page": 100, "media_type": "image", "_fields": "title,slug,caption,source_url"},
             auth=WP_AUTH,
             headers=HEADERS_WP,
             timeout=20,
@@ -1909,13 +1972,13 @@ def _fetch_wikimedia_photo(keyword: str) -> tuple[bytes, str, str, str] | None:
     return None
 
 
-def upload_featured_image(keyword: str, alt_description: str) -> tuple[int | None, str]:
+def upload_featured_image(keyword: str, alt_description: str, category_slug: str = "") -> tuple[int | None, str]:
     """Image à la une : Unsplash si une clé existe, sinon Wikimedia Commons."""
     unsplash_key = request_key_from_orchestrator("unsplash", UNSPLASH_ACCESS_KEY)
     fetched = None
     source = "aucune"
     if unsplash_key:
-        fetched = _fetch_unsplash_photo(keyword, unsplash_key)
+        fetched = _fetch_unsplash_photo(keyword, unsplash_key, category_slug)
         source = "unsplash" if fetched else "aucune"
     if not fetched:
         if not unsplash_key:
@@ -1929,7 +1992,7 @@ def upload_featured_image(keyword: str, alt_description: str) -> tuple[int | Non
     media_id, media_url = _upload_image_bytes(img_data, filename, content_type, alt_description, caption)
     if media_id:
         _used_image_titles().update(
-            _media_identity_keys({"caption": {"rendered": caption}})
+            _media_identity_keys({"caption": {"rendered": caption}, "slug": filename.rsplit(".", 1)[0]})
         )
     return media_id, media_url
 
@@ -1970,6 +2033,14 @@ def _backfill_keyword_for_post(post: dict, category_slug_by_id: dict[int, str]) 
         if slug in _BACKFILL_KEYWORDS_BY_CATEGORY:
             return _BACKFILL_KEYWORDS_BY_CATEGORY[slug]
     return "electric car"
+
+
+def _backfill_category_slug(post: dict, category_slug_by_id: dict[int, str]) -> str:
+    for cat_id in post.get("categories") or []:
+        slug = category_slug_by_id.get(int(cat_id))
+        if slug:
+            return slug
+    return ""
 
 
 def backfill_missing_featured_images(category_ids: dict, limit: int = 3) -> int:
@@ -2065,7 +2136,7 @@ def backfill_missing_featured_images(category_ids: dict, limit: int = 3) -> int:
             str((post.get("title") or {}).get("rendered") or ""), "html.parser"
         ).get_text().strip()
         keyword = _backfill_keyword_for_post(post, category_slug_by_id)
-        media_id, _media_url = upload_featured_image(keyword, title_text)
+        media_id, _media_url = upload_featured_image(keyword, title_text, _backfill_category_slug(post, category_slug_by_id))
         if not media_id:
             print(f"    [Images] Article {post_id} toujours sans image (aucune source).")
             continue
@@ -2421,6 +2492,7 @@ def publish_candidate(
         media_id, media_url = upload_featured_image(
             article["mot_cle_photo"],
             media_alt,
+            category_slug,
         )
 
         assert len(final_title) <= MAX_TITLE_LEN, f"Titre trop long : {len(final_title)}"
