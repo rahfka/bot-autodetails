@@ -57,7 +57,7 @@ def test_publish_candidate_bloque_le_doublon_apres_reecriture(monkeypatch):
             "titre_seo": "Renault dévoile la nouvelle Clio hybride",
             "slug_url": "renault-clio-hybride",
             "nom_categorie": "Nouveautés",
-            "slug_categorie": "nouveautes",
+            "slug_categorie": "actualite",
             "mots_cles_seo": [],
             "focus_keyword": "renault clio",
             "mot_cle_photo": "renault clio",
@@ -76,11 +76,11 @@ def test_publish_candidate_bloque_le_doublon_apres_reecriture(monkeypatch):
         "summary": "s",
         "link": "https://x.test/a",
         "score": 5,
-        "category_slug": "nouveautes",
+        "category_slug": "actualite",
         "source_name": "x.test",
     }
     title, cat, indexed, status = bot.publish_candidate(
-        item, list(PUBLIES), [], {"nouveautes": 3}
+        item, list(PUBLIES), [], {"actualite": 3}
     )
     assert title is None and cat is None and status == "doublon"
 
@@ -95,7 +95,7 @@ def test_publish_candidate_bloque_slug_deja_pris(monkeypatch):
             "titre_seo": "Un titre totalement différent sur autre chose",
             "slug_url": "renault-clio-hybride",
             "nom_categorie": "Nouveautés",
-            "slug_categorie": "nouveautes",
+            "slug_categorie": "actualite",
             "mots_cles_seo": [],
             "focus_keyword": "x",
             "mot_cle_photo": "x",
@@ -111,11 +111,11 @@ def test_publish_candidate_bloque_slug_deja_pris(monkeypatch):
             "summary": "s",
             "link": "https://x.test/b",
             "score": 5,
-            "category_slug": "nouveautes",
+            "category_slug": "actualite",
             "source_name": "x.test",
         }
         title, cat, indexed, status = bot.publish_candidate(
-            item, list(PUBLIES), [], {"nouveautes": 3}
+            item, list(PUBLIES), [], {"actualite": 3}
         )
         assert title is None and status == "doublon"
     finally:

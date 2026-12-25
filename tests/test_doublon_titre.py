@@ -95,7 +95,7 @@ def test_rattrapage_remplace_les_trois_doublons_loc(monkeypatch):
         return _FakeResponse(200, json_data={"featured_media": kwargs["json"]["featured_media"]})
 
     monkeypatch.setattr(bot.requests, "post", fake_post)
-    assert bot.backfill_missing_featured_images({"nouveautes": 2}) == 3
+    assert bot.backfill_missing_featured_images({"actualite": 2}) == 3
     replaced = {url.rsplit("/", 1)[-1] for url, _ in updates}
     assert replaced == {"47", "41", "35"}
 
@@ -141,7 +141,7 @@ def test_rattrapage_remplace_train_et_epave_via_legende(monkeypatch):
         return _FakeResponse(200, json_data={"featured_media": kwargs["json"]["featured_media"]})
 
     monkeypatch.setattr(bot.requests, "post", fake_post)
-    assert bot.backfill_missing_featured_images({"design": 3}) == 2
+    assert bot.backfill_missing_featured_images({"design-2027": 3}) == 2
     assert set(updates) == {"16", "18"}
     # WordPress retire "_embedded" quand "_fields" est présent : la
     # requête de rattrapage ne doit pas l'utiliser (vérifié en direct).

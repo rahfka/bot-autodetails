@@ -6,7 +6,7 @@ Chaîne adaptée de bot-actutv09 (éprouvée en production) :
 - publication WordPress via l'API REST (mot de passe d'application),
   métadonnées SEO SureRank tolérantes, notification IndexNow ;
 - quotas quotidiens par rubrique comptés sur le jour de Paris via l'API WP
-  (Nouveautés 3, Design 1, Technologie 1 — 5 articles/jour maximum) ;
+  (Actualité 3, Design 2027 2 — 5 articles/jour maximum) ;
 - anti-doublon par similarité de jetons + revérification du titre final et
   du slug avant publication (correctif des doublons A9 du 17/12/2026) ;
 - attribution de la source (lien) dans chaque article ;
@@ -69,14 +69,15 @@ MAX_META_LEN = 155
 MIN_ARTICLE_WORDS = 400
 
 # Rubriques du site (slugs WordPress existants) et objectifs quotidiens
-# (jour de Paris) : 3 nouveautés, 1 design, 1 technologie — 5 articles/jour.
+# (jour de Paris) : 3 actualités, 2 design 2027 — 5 articles/jour.
+# Menu site: Actualité, Design 2027, Accessoires auto (page affiliation),
+# Pièces par véhicule (sélecteur) ; seuls les 2 premiers sont éditoriaux.
 CATEGORIES = {
-    "nouveautes": {"name": "Nouveautés", "target": 3},
-    "design": {"name": "Design", "target": 1},
-    "technologie": {"name": "Technologie", "target": 1},
+    "actualite": {"name": "Actualité", "target": 3},
+    "design-2027": {"name": "Design 2027", "target": 2},
 }
 ALLOWED_CATEGORIES = [c["name"] for c in CATEGORIES.values()]
-DEFAULT_CATEGORY_SLUG = "nouveautes"
+DEFAULT_CATEGORY_SLUG = "actualite"
 
 # Sources RSS automobiles françaises publiques, vérifiées le 17/12/2026
 # (HTTP 200 et entrées présentes depuis l'environnement de test ; les flux
@@ -84,28 +85,25 @@ DEFAULT_CATEGORY_SLUG = "nouveautes"
 # vérifiés depuis cet environnement et ne sont donc pas retenus).
 # Les requêtes Google News thématiques (même schéma que bot-actutv09)
 # complètent les deux flux directs retenus.
-NOUVEAUTES_RSS_SOURCES = [
+ACTUALITE_RSS_SOURCES = [
     "https://fr.motor1.com/rss/news/all/",
     "https://www.leblogauto.com/feed/",
-    "https://news.google.com/rss/search?q=nouveaut%C3%A9+automobile+when:24h&hl=fr&gl=FR&ceid=FR:fr",
-    "https://news.google.com/rss/search?q=voiture+%C3%A9lectrique+when:24h&hl=fr&gl=FR&ceid=FR:fr",
+    "https://news.google.com/rss/search?q=actualit%C3%A9+automobile+when:24h&hl=fr&gl=FR&ceid=FR:fr",
+    "https://news.google.com/rss/search?q=rappel+v%C3%A9hicule+OR+rappel+pi%C3%A8ce+automobile+when:72h&hl=fr&gl=FR&ceid=FR:fr",
+    "https://news.google.com/rss/search?q=salon+automobile+OR+Mondial+de+l%27auto+when:72h&hl=fr&gl=FR&ceid=FR:fr",
     "https://news.google.com/rss/search?q=nouveau+mod%C3%A8le+voiture+when:24h&hl=fr&gl=FR&ceid=FR:fr",
 ]
 
-DESIGN_RSS_SOURCES = [
-    "https://news.google.com/rss/search?q=design+automobile+when:72h&hl=fr&gl=FR&ceid=FR:fr",
-    "https://news.google.com/rss/search?q=concept+car+when:72h&hl=fr&gl=FR&ceid=FR:fr",
-]
-
-TECHNOLOGIE_RSS_SOURCES = [
-    "https://news.google.com/rss/search?q=technologie+automobile+when:72h&hl=fr&gl=FR&ceid=FR:fr",
-    "https://news.google.com/rss/search?q=batterie+voiture+%C3%A9lectrique+when:72h&hl=fr&gl=FR&ceid=FR:fr",
+DESIGN_2027_RSS_SOURCES = [
+    "https://news.google.com/rss/search?q=design+automobile+2027+when:72h&hl=fr&gl=FR&ceid=FR:fr",
+    "https://news.google.com/rss/search?q=concept+car+design+when:72h&hl=fr&gl=FR&ceid=FR:fr",
+    "https://news.google.com/rss/search?q=int%C3%A9rieur+voiture+design+habitacle+when:72h&hl=fr&gl=FR&ceid=FR:fr",
+    "https://news.google.com/rss/search?q=nouveau+design+v%C3%A9hicule+restylage+when:72h&hl=fr&gl=FR&ceid=FR:fr",
 ]
 
 SOURCES_BY_CATEGORY = {
-    "nouveautes": NOUVEAUTES_RSS_SOURCES,
-    "design": DESIGN_RSS_SOURCES,
-    "technologie": TECHNOLOGIE_RSS_SOURCES,
+    "actualite": ACTUALITE_RSS_SOURCES,
+    "design-2027": DESIGN_2027_RSS_SOURCES,
 }
 
 # Mots-clés de détection de rubrique pour les flux généralistes
@@ -114,14 +112,15 @@ DESIGN_KEYWORDS = (
     "design", "concept car", "concept-car", "style", "carrosserie",
     "habitacle", "interieur", "silhouette", "restylage", "ligne",
     "phares", "calandre", "jantes", "sellerie", "tableau de bord",
+    "console centrale", "ecran incurve", "materiaux", "ambiance lumineuse",
+    "design 2027", "nouveau design",
 )
 
-TECHNOLOGIE_KEYWORDS = (
-    "batterie", "recharge", "autonomie", "logiciel", "conduite autonome",
-    "lidar", "puce", "800v", "800 volts", "moteur electrique", "hybride",
-    "hydrogene", "charge rapide", "borne de recharge", "intelligence artificielle",
-    "aide a la conduite", "adas", "plateforme", "architecture electrique",
+ACTUALITE_KEYWORDS = (
+    "rappel", "salon", "mondial de l'auto", "lancement", "presentation",
+    "securite", "defaut", "constructeur", "marche automobile", "immatriculations",
 )
+
 
 # Score d'importance éditoriale : les lancements et présentations priment.
 HIGH_IMPORTANCE_KEYWORDS = {
@@ -645,9 +644,9 @@ def format_meta_description(raw_text: str, fallback_title: str, max_len: int = M
         if cleaned:
             cleaned = cleaned[0].upper() + cleaned[1:]
     if len(cleaned) < 110:
-        suffix = " Retrouvez toutes les nouveautés automobiles sur AutoDetails."
+        suffix = " Retrouvez toute l’actualité automobile sur AutoDetails."
         cleaned = f"{cleaned}{suffix}".strip() if cleaned else (
-            f"Retrouvez l'essentiel sur {fallback_title} : nouveautés, design et technologie automobile sur AutoDetails."
+            f"Retrouvez l'essentiel sur {fallback_title} : actualité automobile, rappels, salons et design 2027 sur AutoDetails."
         )
     return _truncate_meta_description(cleaned, max_len)
 
@@ -716,7 +715,7 @@ def ensure_seo_structure_and_keyword(
         )
     else:
         block = (
-            f'<blockquote><em>À lire aussi : <a href="{site_url}">Toutes les nouveautés automobiles sur AutoDetails</a></em></blockquote>'
+            f'<blockquote><em>À lire aussi : <a href="{site_url}">Toute l’actualité automobile sur AutoDetails</a></em></blockquote>'
         )
     content = insert_block_middle(content, block)
 
@@ -1175,22 +1174,19 @@ def fetch_article_context(link: str, fallback_summary: str) -> str:
 
 
 def detect_category_slug(title: str, summary: str) -> str:
-    """Déduit la rubrique (slug) d'un article de flux généraliste.
+    """Design 2027 si design/intérieur domine, sinon Actualité.
 
-    Design et Technologie priment sur Nouveautés quand leurs mots-clés
-    dominent ; sinon l'article est une nouveauté.
+    Rappels véhicules/pièces et salons restent en Actualité même si un
+    mot design apparaît incidemment.
     """
     norm = normalize_text(f"{title} {summary}")
+    if any(kw in norm for kw in ("rappel", "salon", "mondial de l'auto")):
+        return "actualite"
     design_hits = sum(1 for kw in DESIGN_KEYWORDS if kw in norm)
-    techno_hits = sum(1 for kw in TECHNOLOGIE_KEYWORDS if kw in norm)
-    if techno_hits >= 2 and techno_hits >= design_hits:
-        return "technologie"
-    if design_hits >= 2 and design_hits > techno_hits:
-        return "design"
-    if techno_hits == 1 and design_hits == 0:
-        return "technologie"
-    if design_hits == 1 and techno_hits == 0:
-        return "design"
+    if design_hits >= 2:
+        return "design-2027"
+    if design_hits == 1 and any(kw in norm for kw in ("concept", "habitacle", "interieur", "restylage")):
+        return "design-2027"
     return DEFAULT_CATEGORY_SLUG
 
 
@@ -1441,6 +1437,13 @@ def rewrite_article_seo(
     category_slug: str = DEFAULT_CATEGORY_SLUG,
 ) -> dict:
     category_name = CATEGORIES.get(category_slug, CATEGORIES[DEFAULT_CATEGORY_SLUG])["name"]
+    category_guidance = (
+        "Rubrique Design 2027 : centre l'article sur le nouveau design extérieur/intérieur, "
+        "les matériaux, l'habitacle et ce qui change visuellement ; photo = intérieur ou concept."
+        if category_slug == "design-2027" else
+        "Rubrique Actualité : faits, rappels véhicules/pièces, salons, lancements ; "
+        "pour un rappel, précise modèles concernés, risque et démarche uniquement si la source le dit."
+    )
 
     if recent_posts:
         posts_list_str = "\n".join(
@@ -1453,12 +1456,12 @@ def rewrite_article_seo(
     """
     else:
         linking_instructions = f"""
-    - MAILLAGE INTERNE EN CITATION & ITALIQUE OBLIGATOIRE : Insère un bloc de citation <blockquote><em>À lire aussi : <a href="{site_url}">Toutes les nouveautés automobiles sur AutoDetails</a></em></blockquote>.
+    - MAILLAGE INTERNE EN CITATION & ITALIQUE OBLIGATOIRE : Insère un bloc de citation <blockquote><em>À lire aussi : <a href="{site_url}">Toute l’actualité automobile sur AutoDetails</a></em></blockquote>.
     """
 
     editorial_role = (
         "Tu es journaliste automobile et rédacteur SEO senior pour AutoDetails, magazine en ligne "
-        "consacré aux nouveautés véhicules, au design et à la technologie automobile. "
+        "consacré à l’actualité automobile, aux rappels, aux salons, au design 2027, aux accessoires et aux pièces par véhicule. "
         "Rédige des phrases naturelles, fluides et grammaticalement complètes (jamais de suite de "
         "mots-clés sans verbe), explique clairement de quel modèle ou de quelle technologie il "
         "s'agit, ce qui change par rapport à l'existant, et ce que cela implique pour les "
@@ -1487,6 +1490,9 @@ def rewrite_article_seo(
     - LONGUEUR : Rédige un article développé et substantiel d'environ 500 à 700 mots utiles (minimum {MIN_ARTICLE_WORDS} mots).
 
     - FAQ : Ajoute une clé "faq" : exactement 3 questions fréquentes qu'un automobiliste se poserait sur ce sujet, terminées par « ? », avec des réponses de 25 à 55 mots appuyées UNIQUEMENT sur les faits du texte source (aucun chiffre inventé ; si le texte ne répond pas, ne pose pas la question).
+
+    {category_guidance}
+    Maillage commercial seulement si pertinent : accessoires auto en affiliation et pièces par véhicule, sans lien marchand inventé.
 
     {linking_instructions}
 
@@ -1539,7 +1545,7 @@ def rewrite_article_seo(
     slug_source = str(article.get("slug_url") or seo_title or focus_keyword)
     slug_url = (
         re.sub(r"[^a-z0-9-]+", "-", normalize_text(slug_source)).strip("-")[:55]
-        or "nouveaute-automobile"
+        or "actualite-automobile"
     )
 
     meta_desc = format_meta_description(
@@ -1630,9 +1636,8 @@ def _upload_image_bytes(img_data: bytes, filename: str, content_type: str, alt_d
 
 
 _CATEGORY_IMAGE_FALLBACKS = {
-    "nouveautes": ["new electric car", "modern suv road", "city car street"],
-    "design": ["concept car design", "car interior design", "classic car detail"],
-    "technologie": ["electric car charging station", "car dashboard technology", "autonomous car sensor"],
+    "actualite": ["modern car road", "auto show car", "car safety inspection"],
+    "design-2027": ["futuristic car interior", "concept car design", "car interior design"],
 }
 
 
@@ -2003,9 +2008,8 @@ def upload_unsplash_image(keyword: str, alt_description: str) -> tuple[int | Non
 
 
 _BACKFILL_KEYWORDS_BY_CATEGORY = {
-    "nouveautes": "electric car",
-    "design": "concept car",
-    "technologie": "electric car charging",
+    "actualite": "modern car",
+    "design-2027": "futuristic car interior",
 }
 
 
@@ -2714,11 +2718,11 @@ def run() -> None:
     remaining = daily_quota_remaining(done_by_slug)
 
     # Collecte par rubrique. Les flux généralistes (Motor1, Le Blog Auto,
-    # deux premiers flux Nouveautés) passent par la détection de rubrique ;
+    # deux premiers flux Actualité) passent par la détection de rubrique ;
     # les flux thématiques Google News forcent leur rubrique.
     candidates_by_slug: dict[str, list[dict]] = {slug: [] for slug in CATEGORIES}
-    generalist_sources = NOUVEAUTES_RSS_SOURCES[:2]
-    thematic_sources = NOUVEAUTES_RSS_SOURCES[2:]
+    generalist_sources = ACTUALITE_RSS_SOURCES[:2]
+    thematic_sources = ACTUALITE_RSS_SOURCES[2:]
     if any(remaining.get(slug, 0) > 0 for slug in CATEGORIES):
         for item in collect_ranked_candidates(
             generalist_sources,
@@ -2733,7 +2737,7 @@ def run() -> None:
         if remaining.get(slug, 0) <= 0:
             print(f"    [Info {slug}] Quota du jour déjà rempli ({done_by_slug.get(slug, 0)} article(s)).")
             continue
-        sources = thematic_sources if slug == "nouveautes" else SOURCES_BY_CATEGORY[slug]
+        sources = thematic_sources if slug == "actualite" else SOURCES_BY_CATEGORY[slug]
         candidates_by_slug[slug].extend(
             collect_ranked_candidates(
                 sources,

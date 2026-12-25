@@ -159,7 +159,7 @@ def test_rattrapage_images_articles_sans_image(monkeypatch):
         return _FakeResponse(200, json_data={"featured_media": 88})
 
     monkeypatch.setattr(bot.requests, "post", fake_post)
-    assert bot.backfill_missing_featured_images({"nouveautes": 2}) == 1
+    assert bot.backfill_missing_featured_images({"actualite": 2}) == 1
     assert seen_keywords == ["Xiaomi car"]
     assert updates and updates[0][1] == {"featured_media": 88}
 
@@ -189,7 +189,7 @@ def test_reecriture_trop_courte_une_seconde_tentative(monkeypatch):
     calls = []
     monkeypatch.setattr(bot, "call_llm_json",
                         lambda prompt: (calls.append(prompt), short if len(calls) == 1 else long)[1])
-    article = bot.rewrite_article_seo("Titre source", "Résumé", "https://example.test", [], "nouveautes")
+    article = bot.rewrite_article_seo("Titre source", "Résumé", "https://example.test", [], "actualite")
     # 2 appels de rédaction (courte puis longue) + 1 appel FAQ de secours
     # (la réponse mockée ne contient pas de clé "faq").
     assert len(calls) == 3
@@ -205,7 +205,7 @@ def test_slug_reel_wordpress_memorise(monkeypatch):
         "titre_seo": "Volkswagen : le SUV électrique cartonne",
         "slug_url": "volkswagen-id-4-succes-defis",
         "nom_categorie": "Nouveautés",
-        "slug_categorie": "nouveautes",
+        "slug_categorie": "actualite",
         "mots_cles_seo": ["Volkswagen"],
         "focus_keyword": "volkswagen",
         "mot_cle_photo": "car",
@@ -223,8 +223,8 @@ def test_slug_reel_wordpress_memorise(monkeypatch):
     }))
     item = {"title": "Volkswagen cartonne", "summary": "s",
             "link": "https://example.test/src", "score": 5,
-            "category_slug": "nouveautes", "source_name": "Motor1"}
-    title, _cat, _ok, _status = bot.publish_candidate(item, [], [], {"nouveautes": 2})
+            "category_slug": "actualite", "source_name": "Motor1"}
+    title, _cat, _ok, _status = bot.publish_candidate(item, [], [], {"actualite": 2})
     assert title is not None
     assert "suv-electrique-volkswagen-chine" in bot.PUBLISHED_SLUGS
 
