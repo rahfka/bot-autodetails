@@ -258,3 +258,39 @@ def test_feed_selection_rotation_deterministe():
 def test_feed_promos_prioritaires_sur_selection():
     offers,_,_,diag=promos.feed_offers_from_lines(iter(FEED_CSV))
     assert diag["mode"]=="promos" and len(offers)==1 and offers[0]["kind"]=="promo"
+
+
+def test_render_block_grille_responsive():
+    offers = promos.valid_offers([coupon()], NOW)
+    block = promos.render_block(offers, "", "25/12/2026")
+    assert 'class="promos-grille"' in block
+    assert "grid-template-columns:repeat(3,minmax(0,1fr))" in block
+    assert "@media (max-width:1024px)" in block
+    assert "grid-template-columns:repeat(2,minmax(0,1fr))" in block
+    assert "@media (max-width:640px)" in block
+    assert "grid-template-columns:minmax(0,1fr)" in block
+    assert "object-fit:contain" in block and "height:180px" in block
+
+
+def test_publish_homepage_headers_navigateur_context_edit(monkeypatch):
+    monkeypatch.setenv("WP_URL", "https://www.autodetails.fr")
+    monkeypatch.setenv("WP_USER", "u")
+    monkeypatch.setenv("WP_APP_PASSWORD", "p")
+    calls = []
+    class Resp:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+        def json(self):
+            return {"content": {"raw": "A" + promos.MARKER_START + "OLD" + promos.MARKER_END + "B"}}
+    class Sess:
+        def get(self, url, **kw):
+            calls.append(("get", url, kw)); return Resp()
+        def post(self, url, **kw):
+            calls.append(("post", url, kw)); return Resp()
+    promos.publish_homepage("NEW", session=Sess())
+    assert calls[0][2]["params"] == {"context": "edit"}
+    for _, _, kw in calls:
+        assert "Mozilla/5.0" in kw["headers"]["User-Agent"]
+        assert kw["headers"]["Accept"] == "application/json"
+        assert kw["headers"]["Referer"] == "https://www.autodetails.fr/"
+    assert calls[1][2]["headers"]["Content-Type"] == "application/json"
