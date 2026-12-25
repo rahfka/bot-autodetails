@@ -42,6 +42,7 @@ import json
 import os
 import re
 import sys
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 import requests
@@ -209,18 +210,18 @@ def _fmt_eur(value):
     return f"{value:.2f}".replace(".", ",") + " €"
 
 def feed_offers_from_lines(lines):
-    """Parse CSV Admitad en streaming; retourne (offres, rejets, lignes)."""
+    """Parse CSV Admitad; retourne (offres, rejets, lignes, diagnostic)."""
     iterator = iter(lines)
     first = next(iterator, "")
     if not first:
-        return [], {"flux_vide": 1}, 0
+        return [], {"flux_vide": 1}, 0, {"format":"csv","csv_headers":[],"rows":0}
     delimiter = max([";", ",", "\t", "|"], key=lambda d: first.count(d))
     def chained():
         yield first
         yield from iterator
     reader = csv.DictReader(chained(), delimiter=delimiter)
     if not reader.fieldnames:
-        return [], {"entete_absente": 1}, 0
+        return [], {"entete_absente": 1}, 0, {"format":"csv","csv_headers":[],"rows":0}
     reader.fieldnames = [_norm(f).replace(" ", "_") for f in reader.fieldnames]
     rejected, heap, seen, rows = {}, [], set(), 0
     def reject(r): rejected[r] = rejected.get(r, 0) + 1
@@ -270,14 +271,70 @@ def feed_offers_from_lines(lines):
         elif item[:2] > heap[0][:2]:
             heapq.heapreplace(heap, item)
     offers = [x[3] for x in sorted(heap, key=lambda x: (-x[0], x[1]))[:MAX_OFFERS]]
-    return offers, rejected, rows
+    diag={"format":"csv","csv_headers":reader.fieldnames,"rows":rows}
+    return offers, rejected, rows, diag
+
+def _xml_offers(chunks):
+    parser=ET.XMLPullParser(events=("end",)); offers=[]; rejected={}; rows=0
+    def reject(r): rejected[r]=rejected.get(r,0)+1
+    def local(t): return t.rsplit("}",1)[-1].lower()
+    for chunk in chunks:
+        if not chunk: continue
+        parser.feed(chunk)
+        for _,el in parser.read_events():
+            if local(el.tag) not in {"offer","item","entry"}: continue
+            rows+=1
+            row={local(c.tag):(c.text or "").strip() for c in el}
+            # Google Merchant: price peut etre prix solde, sale_price explicite prioritaire
+            name=_first(row,"name","title","product_name"); link=_first(row,"url","link","goto_link")
+            cat=_first(row,"category_name","category","product_type","google_product_category")
+            price=_price(_first(row,"sale_price","price","prix")); old=_price(_first(row,"oldprice","old_price","price_old","retail_price"))
+            if _first(row,"sale_price") and _first(row,"price"): old=_price(row["price"])
+            disc=_price(_first(row,"discount","remise").replace("%",""))
+            cur=_first(row,"currencyid","currency_id","currency").upper()
+            if not name or not link.startswith("https://"): reject("lien_ou_nom_absent"); el.clear(); continue
+            if cur and cur not in {"EUR","EURO"}: reject("devise_non_eur"); el.clear(); continue
+            if price is None or price<=0: reject("prix_absent"); el.clear(); continue
+            pct=round((1-price/old)*100) if old and old>price else (round(disc) if disc and disc>0 else None)
+            if not pct: reject("non_remise"); el.clear(); continue
+            if not any(k in _norm(cat+" "+name) for k in AUTO_KEYWORDS): reject("categorie_non_auto"); el.clear(); continue
+            image=_first(row,"picture","image","image_link")
+            offers.append({"name":name,"description":cat,"discount":f"-{pct}%","promocode":"","link":link,"date_end":"","source":"admitad-feed","price_label":_fmt_eur(price),"old_price_label":_fmt_eur(old) if old and old>price else "","image":image if image.startswith("https://") else ""})
+            el.clear()
+            if rows>=FEED_MAX_ROWS: break
+    offers=sorted(offers,key=lambda o:-int(o["discount"].strip("-%")))[:MAX_OFFERS]
+    return offers,rejected,rows,{"format":"xml","csv_headers":[],"rows":rows}
 
 def fetch_feed_offers(feed_url, session=requests):
     resp = session.get(feed_url, stream=True, timeout=(10, 60),
                        headers={"User-Agent": "AutoDetails promos bot"})
+    ctype=(resp.headers.get("Content-Type","") if getattr(resp,"headers",None) else "").split(";")[0].strip().lower()
+    diag={"http_status":getattr(resp,"status_code",None),"content_type":ctype}
     _raise_with_body(resp, "Admitad flux produits")
-    lines = resp.iter_lines(decode_unicode=True)
-    return feed_offers_from_lines(lines)
+    chunks=resp.iter_content(chunk_size=65536)
+    first=next((c for c in chunks if c),b"")
+    if isinstance(first,str): first=first.encode()
+    head=first[:512].lstrip().lower()
+    def all_chunks():
+        yield first
+        yield from chunks
+    if "html" in ctype or head.startswith((b"<!doctype html",b"<html")):
+        return [],{"format_html_non_supporte":1},0,{**diag,"format":"html","csv_headers":[],"rows":0,
+          "error":"Flux HTML recu au lieu de CSV/XML: verifier lien export Admitad"}
+    if "xml" in ctype or head.startswith(b"<?xml") or head.startswith((b"<yml_catalog",b"<rss",b"<feed")):
+        offers,rejected,rows,d=_xml_offers(all_chunks())
+    else:
+        text=(c.decode("utf-8","replace") if isinstance(c,bytes) else c for c in all_chunks())
+        # iter_content peut couper une ligne: bufferiser par lignes
+        def lines():
+            buf=""
+            for part in text:
+                buf+=part
+                while "\n" in buf:
+                    line,buf=buf.split("\n",1); yield line.rstrip("\r")
+            if buf: yield buf
+        offers,rejected,rows,d=feed_offers_from_lines(lines())
+    return offers,rejected,rows,{**diag,**d}
 
 
 def render_block(offers: list[dict], ebay_link: str, today_label: str) -> str:
@@ -380,7 +437,8 @@ def main() -> int:
         journal["rejected"] = rejected
         journal["sources"].append(f"admitad:{len(coupons)} coupons")
         if not offers and _env("ADMITAD_FEED_URL"):
-            offers, feed_rejected, feed_rows = fetch_feed_offers(_env("ADMITAD_FEED_URL"))
+            offers, feed_rejected, feed_rows, feed_diag = fetch_feed_offers(_env("ADMITAD_FEED_URL"))
+            journal["feed_diag"] = feed_diag
             journal["rejected_feed"] = feed_rejected
             journal["sources"].append(f"admitad-feed:{feed_rows} lignes")
         if not offers:

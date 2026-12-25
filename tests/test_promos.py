@@ -157,7 +157,7 @@ FEED_CSV = [
 
 
 def test_feed_streaming_discounted_auto_eur_only():
-    offers, rejected, rows = promos.feed_offers_from_lines(iter(FEED_CSV))
+    offers, rejected, rows, diag = promos.feed_offers_from_lines(iter(FEED_CSV))
     assert rows == 5
     assert len(offers) == 1
     assert offers[0]["name"].startswith("Plaquettes")
@@ -174,7 +174,7 @@ def test_feed_discount_field_and_render_price_image():
         "title,price,discount,currency,link,category,image_link",
         '"GPS auto écran",79.99,20,EUR,https://ad.admitad.com/g/gps/,Accessoire auto,https://img.test/gps.jpg',
     ]
-    offers, rejected, rows = promos.feed_offers_from_lines(iter(lines))
+    offers, rejected, rows, diag = promos.feed_offers_from_lines(iter(lines))
     assert len(offers) == 1 and offers[0]["discount"] == "-20%"
     block = promos.render_block(offers, "", "25/12/2026")
     assert "79,99 €" in block and "img.test/gps.jpg" in block
@@ -185,11 +185,34 @@ def test_feed_max_six_best_discounts():
     lines = ["name;price;oldprice;currencyId;url;category_name"]
     for i in range(10):
         lines.append(f"Filtre à huile {i};{100-i};100;EUR;https://ad.admitad.com/g/{i}/;Filtres")
-    offers, rejected, rows = promos.feed_offers_from_lines(iter(lines))
+    offers, rejected, rows, diag = promos.feed_offers_from_lines(iter(lines))
     assert len(offers) == 6
     assert offers[0]["discount"] == "-9%"
 
 
 def test_feed_empty_fail_closed():
-    offers, rejected, rows = promos.feed_offers_from_lines(iter([]))
+    offers, rejected, rows, diag = promos.feed_offers_from_lines(iter([]))
     assert offers == [] and rows == 0 and rejected == {"flux_vide": 1}
+
+def test_feed_diag_csv_headers():
+    offers,rejected,rows,diag=promos.feed_offers_from_lines(iter(FEED_CSV))
+    assert diag["format"]=="csv" and "name" in diag["csv_headers"] and diag["rows"]==rows
+
+class _Resp:
+    status_code=200; reason="OK"
+    def __init__(self,body,ctype): self.body=body; self.headers={"Content-Type":ctype}
+    def iter_content(self,chunk_size=65536): yield self.body
+class _Sess:
+    def __init__(self,r): self.r=r
+    def get(self,*a,**k): return self.r
+
+def test_fetch_feed_diag_html_explicit_no_url():
+    r=_Resp(b"<html>login</html>","text/html; charset=utf-8")
+    offers,rejected,rows,diag=promos.fetch_feed_offers("https://secret.example/x?code=abc",session=_Sess(r))
+    assert offers==[] and rejected=={"format_html_non_supporte":1}
+    assert diag["http_status"]==200 and diag["content_type"]=="text/html" and "secret" not in str(diag)
+
+def test_fetch_feed_xml_google_discounted():
+    xml=b"""<?xml version="1.0"?><rss xmlns:g="http://base.google.com/ns/1.0"><channel><item><title>Filtre huile auto</title><link>https://example.com/p</link><g:price>20 EUR</g:price><g:sale_price>10 EUR</g:sale_price><g:image_link>https://example.com/i.jpg</g:image_link></item></channel></rss>"""
+    offers,rejected,rows,diag=promos.fetch_feed_offers("https://x",session=_Sess(_Resp(xml,"application/xml")))
+    assert len(offers)==1 and offers[0]["discount"]=="-50%" and diag["format"]=="xml" and rows==1
