@@ -1,0 +1,30 @@
+name: Promos affiliées AutoDetails
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Test sans publier"
+        type: boolean
+        default: true
+  schedule:
+    - cron: "15 6 * * *"
+
+jobs:
+  promos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - run: python promos.py
+        env:
+          ADMITAD_CLIENT_ID: ${{ secrets.ADMITAD_CLIENT_ID }}
+          ADMITAD_CLIENT_SECRET: ${{ secrets.ADMITAD_CLIENT_SECRET }}
+          EBAY_TRACKED_LINK: ${{ secrets.EBAY_TRACKED_LINK }}
+          WP_URL: ${{ secrets.WP_URL }}
+          WP_USER: ${{ secrets.WP_USER }}
+          WP_APP_PASSWORD: ${{ secrets.WP_APP_PASSWORD }}
+          PROMOS_DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
