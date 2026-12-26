@@ -1079,7 +1079,7 @@ def build_guides_block(guides: list[dict]) -> str:
         f'Guide : {_html.escape(str(g["label"]))} — bien choisir et comparer les prix</a></li>'
         for g in guides
     )
-    return f"{GUIDES_MARKER}\n<h2>Nos guides pièces</h2>\n<ul>\n{items}\n</ul>"
+    return f"{GUIDES_MARKER}\n<h2>Nos guides entretien</h2>\n<ul>\n{items}\n</ul>"
 
 
 def sanitize_faq(raw: object) -> list[dict]:
@@ -1696,7 +1696,7 @@ def rewrite_article_seo(
 
     editorial_role = (
         "Tu es journaliste automobile et rédacteur SEO senior pour AutoDetails, magazine en ligne "
-        "consacré à l’actualité automobile, aux rappels, aux salons, au design 2027, aux accessoires et aux pièces par véhicule. "
+        "consacré à l’actualité automobile, aux rappels, aux salons, au design 2027, aux accessoires et aux guides d’entretien simples. "
         "Rédige des phrases naturelles, fluides et grammaticalement complètes (jamais de suite de "
         "mots-clés sans verbe), explique clairement de quel modèle ou de quelle technologie il "
         "s'agit, ce qui change par rapport à l'existant, et ce que cela implique pour les "
@@ -1728,7 +1728,7 @@ def rewrite_article_seo(
     - FAQ : Ajoute une clé "faq" : exactement 3 questions fréquentes qu'un automobiliste se poserait sur ce sujet, terminées par « ? », avec des réponses de 25 à 55 mots appuyées UNIQUEMENT sur les faits du texte source (aucun chiffre inventé ; si le texte ne répond pas, ne pose pas la question).
 
     {category_guidance}
-    Maillage commercial seulement si pertinent : accessoires auto et pièces par véhicule. Tout lien marchand/pièce doit être un lien d’affiliation tracké (Admitad/eBay Partner) avec rel="sponsored nofollow noopener" ; aucun lien marchand direct non affilié, aucun lien inventé. À défaut de lien tracké, lier uniquement la page interne sélecteur/guide.
+    Maillage commercial seulement si pertinent : accessoires auto et guides d’entretien. Tout lien marchand/pièce doit être un lien d’affiliation tracké (Admitad/eBay Partner) avec rel="sponsored nofollow noopener" ; aucun lien marchand direct non affilié, aucun lien inventé. À défaut de lien tracké, lier uniquement la page interne accessoires/guides.
 
     {linking_instructions}
 
