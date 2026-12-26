@@ -29,7 +29,7 @@ Variables d'environnement :
 - ADMITAD_FEED_URL : URL d'export CSV du flux produits Admitad France
   (secret GitHub, jamais dans le code). Plan B si 0 coupon FR : produits
   remisés streamés ; si le flux n'a ni oldprice ni discount, fallback
-  honnête « Sélection pièces du jour » (prix du flux, aucune remise
+  honnête « Sélection accessoires du jour » (prix du flux, aucune remise
   annoncée), catégories utiles, prix bas, rotation quotidienne.
 - PROMOS_DRY_RUN=1 : récupère et affiche le bloc sans publier.
 """
@@ -179,31 +179,36 @@ def valid_offers(coupons: list[dict], now: datetime) -> list[dict]:
 
 FEED_MAX_ROWS = 200_000
 FEED_KEEP = 50
-AUTO_KEYWORDS = (
-    "frein", "plaquette", "disque", "batterie", "essuie", "filtre",
-    "amortisseur", "huile", "bougie", "embrayage", "courroie",
-    "alternateur", "demarreur", "démarreur", "pneu", "jante",
-    "phare", "feu ", "retroviseur", "rétroviseur", "echappement",
-    "échappement", "suspension", "direction", "climatisation",
-    "radiateur", "pompe a eau", "pompe à eau", "accessoire auto",
-    "gps auto", "autoradio", "dashcam", "support telephone",
-    "support téléphone", "chargeur auto", "booster", "gonfleur",
+# Sélection du jour : accessoires uniquement (décision 26/12/2026).
+# Aucune pièce mécanique (freinage, embrayage, direction, refroidissement,
+# échappement, moteur, suspension, filtres, batterie de démarrage...).
+ACCESSORY_GROUPS = (
+    ("Support téléphone", ("support telephone", "support téléphone", "support smartphone", "porte-telephone", "porte-téléphone")),
+    ("Chargeur", ("chargeur auto", "chargeur usb", "chargeur allume-cigare", "adaptateur allume-cigare", "cable de charge", "câble de charge")),
+    ("Dashcam", ("dashcam", "camera embarquee", "caméra embarquée", "camera de bord", "caméra de bord")),
+    ("Housses", ("housse de siege", "housse de siège", "housses de siege", "housses de siège", "couvre-siege", "couvre-siège")),
+    ("Tapis", ("tapis de sol", "tapis auto", "tapis de coffre")),
+    ("Aspirateur", ("aspirateur auto", "aspirateur voiture", "aspirateur de voiture")),
+    ("Organisateur", ("organisateur de coffre", "organisateur coffre", "organisateur de siege", "organisateur de siège", "rangement coffre", "filet de coffre")),
+    ("Booster", ("booster de batterie", "booster batterie", "demarreur autonome", "démarreur autonome", "jump starter")),
+    ("Gonfleur", ("gonfleur", "compresseur d'air portable", "compresseur portable")),
+    ("Autoradio", ("autoradio", "poste radio auto", "ecran tactile auto", "écran tactile auto")),
+    ("GPS", ("gps auto", "gps voiture", "navigateur gps")),
+    ("Sécurité", ("gilet de securite", "gilet de sécurité", "triangle de signalisation", "kit de securite", "kit de sécurité", "extincteur auto", "antivol auto", "marteau brise-vitre")),
 )
-
-SELECTION_GROUPS = (
-    ("Freinage", ("frein", "plaquette", "disque")),
-    ("Batteries", ("batterie",)),
-    ("Filtres", ("filtre",)),
-    ("Essuie-glaces", ("essuie",)),
-    ("Éclairage", ("phare", "feu ", "optique", "antibrouillard")),
-    ("Moteur", ("bougie", "courroie", "alternateur", "demarreur", "démarreur", "huile")),
-    ("Suspension", ("amortisseur", "suspension", "rotule", "triangle")),
-    ("Embrayage", ("embrayage", "volant moteur")),
-    ("Direction", ("direction", "rotule de direction", "crémaillère", "cremaillere")),
-    ("Refroidissement", ("radiateur", "pompe a eau", "pompe à eau", "thermostat")),
-    ("Échappement", ("echappement", "échappement", "silencieux", "catalyseur")),
-    ("Accessoires auto", ("gps auto", "autoradio", "dashcam", "support telephone", "support téléphone", "chargeur auto", "booster", "gonfleur", "accessoire auto")),
+# Mots mécaniques : rejet explicite même si un mot accessoire apparaît
+# (ex. « booster » ne doit pas laisser passer un kit embrayage).
+MECHANICAL_KEYWORDS = (
+    "frein", "plaquette", "disque de frein", "embrayage", "volant moteur",
+    "direction", "cremaillere", "crémaillère", "radiateur", "thermostat",
+    "pompe a eau", "pompe à eau", "echappement", "échappement", "silencieux",
+    "catalyseur", "amortisseur", "suspension", "rotule", "triangle de suspension",
+    "alternateur", "courroie", "bougie", "filtre a huile", "filtre à huile",
+    "filtre a air moteur", "injecteur", "turbo", "cardan", "roulement de roue",
+    "batterie de demarrage", "batterie de démarrage",
 )
+AUTO_KEYWORDS = tuple(k for _, keys in ACCESSORY_GROUPS for k in keys)
+SELECTION_GROUPS = ACCESSORY_GROUPS
 SELECTION_PRICE_MIN, SELECTION_PRICE_MAX = 8.0, 100.0
 # Petites pièces sans intérêt éditorial/commercial en sélection homepage.
 SELECTION_TRIVIAL = ("vis", "boulon", "ecrou", "écrou", "rondelle", "cosse",
@@ -381,8 +386,10 @@ def feed_offers_from_lines(lines, today=None):
         if available in {"0", "false", "no", "non", "out of stock", "rupture"}:
             reject("indisponible"); continue
         hay = _norm(category + " " + name)
+        if any(k in hay for k in MECHANICAL_KEYWORDS):
+            reject("piece_mecanique_exclue"); continue
         if not any(k in hay for k in AUTO_KEYWORDS):
-            reject("categorie_non_auto"); continue
+            reject("categorie_non_accessoire"); continue
         pct = None
         if old and old > price:
             pct = round((1 - price / old) * 100)
@@ -488,7 +495,9 @@ def _xml_offers(chunks):
             if price is None or price<=0: reject("prix_absent"); el.clear(); continue
             pct=round((1-price/old)*100) if old and old>price else (round(disc) if disc and disc>0 else None)
             if not pct: reject("non_remise"); el.clear(); continue
-            if not any(k in _norm(cat+" "+name) for k in AUTO_KEYWORDS): reject("categorie_non_auto"); el.clear(); continue
+            hay_xml=_norm(cat+" "+name)
+            if any(k in hay_xml for k in MECHANICAL_KEYWORDS): reject("piece_mecanique_exclue"); el.clear(); continue
+            if not any(k in hay_xml for k in AUTO_KEYWORDS): reject("categorie_non_accessoire"); el.clear(); continue
             image=_first(row,"picture","image","image_link")
             offers.append({"name":name,"description":cat,"discount":f"-{pct}%","promocode":"","link":link,"date_end":"","source":"admitad-feed","price_label":_fmt_eur(price),"old_price_label":_fmt_eur(old) if old and old>price else "","image":image if image.startswith("https://") else ""})
             el.clear()
@@ -575,7 +584,7 @@ def render_block(offers: list[dict], ebay_link: str, today_label: str) -> str:
             "Voir les offres</a></div>"
         )
     selection = bool(offers) and all(o.get("kind") == "selection" for o in offers)
-    title = "Sélection pièces du jour" if selection else "Promos pièces auto du jour"
+    title = "Sélection accessoires du jour" if selection else "Promos accessoires auto du jour"
     intro = ("Sans remise annoncée : le prix de vente réel est affiché chez le marchand, le flux ne le garantissant pas. "
              if selection else "")
     return (
