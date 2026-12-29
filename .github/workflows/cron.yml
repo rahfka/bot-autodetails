@@ -2,9 +2,16 @@ name: Bot AutoDetails
 
 on:
   schedule:
-    # Toutes les 2 h ; le bot ne publie que dans les fenêtres 7h-22h Paris
-    # et les quotas quotidiens empêchent les doublons.
+    # Secours si le dispatch brainbot manque un créneau : créneaux impairs
+    # 7h-21h Paris, toutes les 2 h. GitHub planifie en UTC, d'où deux crons :
+    # hiver (Paris UTC+1) 6h-20h UTC, été (Paris UTC+2) 5h-19h UTC.
+    # Les deux sont actifs toute l'année : l'étape « Garde saison » écarte
+    # le cron hors saison, donc jamais de run toutes les heures. Si brainbot
+    # a déjà déclenché le créneau, les quotas quotidiens (2 articles/jour,
+    # comptés sur le jour de Paris) et l'anti-doublon de bot.py empêchent
+    # toute republication.
     - cron: "0 6,8,10,12,14,16,18,20 * * *"
+    - cron: "0 5,7,9,11,13,15,17,19 * * *"
   workflow_dispatch:
     inputs:
       slot:
@@ -15,19 +22,50 @@ on:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+    # Jamais deux runs en parallèle : le quota du jour est compté en début
+    # de run, un chevauchement dispatch + schedule pourrait le dépasser.
+    concurrency:
+      group: bot-autodetails
+      cancel-in-progress: false
     steps:
+      - name: Garde saison (cron hiver/été)
+        id: garde
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "Déclenchement $EVENT_NAME : run autorisé."
+            exit 0
+          fi
+          offset="$(TZ=Europe/Paris date +%z)"
+          hiver="0 6,8,10,12,14,16,18,20 * * *"
+          ete="0 5,7,9,11,13,15,17,19 * * *"
+          if { [ "$offset" = "+0100" ] && [ "$SCHEDULE" = "$hiver" ]; } || { [ "$offset" = "+0200" ] && [ "$SCHEDULE" = "$ete" ]; }; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "Cron de saison (Paris UTC$offset) : créneau impair 7h-21h Paris, run autorisé."
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Cron hors saison (Paris UTC$offset, schedule=$SCHEDULE) : run écarté, le cron de saison couvre les créneaux impairs."
+          fi
+
       - name: Checkout du dépôt
+        if: steps.garde.outputs.run == 'true'
         uses: actions/checkout@v4
 
       - name: Installer Python
+        if: steps.garde.outputs.run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Installer les dépendances
+        if: steps.garde.outputs.run == 'true'
         run: pip install -r requirements.txt
 
       - name: Lancer le bot
+        if: steps.garde.outputs.run == 'true'
         env:
           WP_URL: ${{ secrets.WP_URL }}
           WP_USER: ${{ secrets.WP_USER }}
